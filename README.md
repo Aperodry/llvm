@@ -1,61 +1,31 @@
-<h1 align="center">Arkari Just ARKARI</br>
-</h1>
-<table align="center">
-  <tr>
-    <td align="center">
-      <a href="https://qm.qq.com/q/ZBra3aCswY">
-        <img src="./assets/qrcode_1775907901061.jpg" alt="Arkari 动漫角色交流群二维码" width="160" />
-      </a>
-    </td>
-    <td align="center">
-      <a href="https://t.me/llvm_arkari">
-        <td align="center">
-      <a href="https://t.me/llvm_arkari">
-        <img src="https://img.shields.io/badge/Telegram-飞机群组-58EFF2?style=for-the-badge&logo=telegram&logoColor=white" alt="加入Telegram群组" />
-      </a>
-      <br />
-      <a href="https://discord.gg/f5nDYjsrKZ">
-        <img src="https://img.shields.io/badge/Discord-加入群组-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="加入Discord群组" />
-      </a>
-      <br />
-      <a href="https://qm.qq.com/q/ZBra3aCswY">
-        <img src="https://img.shields.io/badge/QQ%E7%BE%A4-795322920-12B7F5?style=for-the-badge&logo=tencentqq&logoColor=white" alt="加入QQ群聊" />
-      </a>
-      <br />
-      <a href="https://codextopapi.com/">
-        <img src="https://img.shields.io/badge/[AD]AI中转大巴车-QQ群 441337845-12B7F5?style=for-the-badge&logo=tencentqq&logoColor=white" alt="加入QQ群聊" />
-      </a>
-      <br/>
-    </td>
-      <br />
-    </td>
-  </tr>
-</table>
+<h1 align="center">LLVM Vault (<code>llvm-vault</code>)</h1>
 
 <p align="center">
- <a href="https://github.com/KomiMoe/Arkari/issues">
-  <img src="https://img.shields.io/github/issues/komimoe/Arkari?colorA=363a4f&colorB=e6b2cc&style=for-the-badge"/> 
- </a>
- <a href="https://github.com/KomiMoe/Arkari/network/members">
-  <img src="https://img.shields.io/github/forks/komimoe/Arkari?colorA=363a4f&colorB=e6b2cc&style=for-the-badge"/> 
- </a>  
- <a href="https://github.com/KomiMoe/Arkari/stargazers">
-  <img src="https://img.shields.io/github/stars/komimoe/Arkari?colorA=363a4f&colorB=e6b2cc&style=for-the-badge"/> 
- </a>
- <a href="https://github.com/KomiMoe/Arkari/LICENSE">
-  <img src="https://img.shields.io/github/license/komimoe/Arkari?colorA=363a4f&colorB=e6b2cc&style=for-the-badge"/> 
- </a>
+  <a href="./README_en.md">English</a> ·
+  <a href="./docs/LLVM_VAULT_DESIGN.md">设计规格文档 (LVLT v1)</a>
 </p>
-<p align="center">
- <a href="./README_en.md">
-  <img src="https://img.shields.io/badge/README-English-blue.svg?colorA=161b1d&colorB=20afdf&style=for-the-badge" alt="Read in English"/>
- </a>
-</p>
-<h3 align="center">Yet another LLVM-based obfuscator derived from Goron</h3>
+
+<h3 align="center">基于 Arkari (LLVM 23.1.1) 的源码透明加解密与代码混淆编译器</h3>
 
 ## 介绍
 
-当前支持特性：
+**LLVM Vault** 是在 [Arkari](https://github.com/KomiMoe/Arkari)（LLVM 23.1.1）基础上扩展的编译器工具链：保留全部 LLVM IR 混淆能力，同时在 `llvm::vfs` 虚拟文件系统层内建 **`LVLT v1` 源码透明解密引擎** 与配套 CLI 工具 `llvm-vault`，实现**云端编译源码明文不落盘**。
+
+### 核心新增：`llvm-vault` 源码透明加解密（`LVLT v1`）
+
+详细协议与架构说明请参阅 [docs/LLVM_VAULT_DESIGN.md](./docs/LLVM_VAULT_DESIGN.md)。
+
+- **源码明文不落盘**：本机使用 `llvm-vault encrypt` 将源码目录加密为保留原扩展名（`.cpp` / `.h` 等）的密文工程包；云端编译器在 `llvm::vfs::VaultFileSystem`（挂载于 `getRealFileSystem()` / `createPhysicalFileSystem()`）中实时解密至受保护内存缓冲区，析构时自动安全擦除明文（Windows 下调用 `SecureZeroMemory`，Unix 下使用防死存储消除清零）。
+- **独立 `LVLT v1` 二进制协议**：参考 [FiloSottile/age](https://github.com/FiloSottile/age) 的 **64 KiB STREAM 分块 + RFC 8439 ChaCha20-Poly1305 AEAD + 末块防截断标记** 密码学结构，采用 128 字节固定二进制头（PNG 风格非 ASCII 魔数 `\x89LVLT\r\n\x1a` + 精确 `PlaintextSize` + 8B `KeyId` + 32B `FileSalt` + 16B `StreamNonce` + 32B `HeaderMAC`），使用 LLVM 内置 SIMD **BLAKE3-Keyed** 做密钥派生与头部认证，并将 `HeaderMAC` 绑定进 `StreamKey` 派生，与官方 `age` 协议完全隔离。
+- **高性能与零开销直通**：
+  - 未设置 `LLVM_VAULT_KEY` 时直接返回底层 `RealFileSystem`，编译期零开销；
+  - 设置密钥后，对 `< 144` 字节文件及非 `LVLT` 魔数的明文头文件（Windows SDK / STL）单次读盘零拷贝直通；
+  - 运行时 CPUID 自动分派 `ChaCha20-Poly1305` 加速内核（x86_64 支持 AVX2 8-block / SSE2 4-block，AArch64 支持 NEON，其余平台 Portable C++17 回退）。
+- **完整兼容 `-mllvm` 混淆与 VS 2022 (`ClangCL`)**：同时支持 `x64` 与 `x86 (Win32)` 双架构工具链，可在密文源码上直接叠加全部 Arkari `-mllvm -irobf-*` 混淆参数参与编译，并支持通过 `,` 或 `;` 分隔多密钥实现 `KeyId` 匹配轮换。
+
+### 代码混淆特性 (Arkari)
+
+当前继承并支持的混淆特性：
 
 - 混淆过程间相关
 - 间接跳转,并加密跳转目标(`-mllvm -irobf-indbr`)
@@ -68,6 +38,90 @@
 - Microsoft CXXABI RTTI Name 擦除器 (实验性功能!) [需要指定配置文件路径 以及 配置文件`randomSeed`字段(32字节，不足会在后面补0，超过会截断)] (`-mllvm -irobf-rtti`) (Win64-MT-20.1.7-obf1.7.0 or later)
 - 全部 (`-mllvm -irobf-indbr -mllvm -irobf-icall -mllvm -irobf-indgv -mllvm -irobf-cse -mllvm -irobf-fla -mllvm -irobf-cie -mllvm -irobf-cfe -mllvm -irobf-rtti`)
 - 或直接通过配置文件管理(`-mllvm -arkari-cfg="配置文件路径|Your config path"`) (Win64-MT-20.1.7-obf1.7.0 or later)
+
+## `llvm-vault` 使用指南
+
+### 1. 本机生成密钥并加密工程
+
+```powershell
+# 1) 生成 256-bit 主密钥（格式：LVLT-V1-<64位hex>，可选 -q 仅输出密钥串）
+llvm-vault.exe keygen
+
+# 2) 临时设置会话密钥并多线程打包加密源码目录（保留原文件名并原样复制 .sln/.vcxproj/资源文件）
+$env:LLVM_VAULT_KEY = "LVLT-V1-..."
+llvm-vault.exe encrypt --src .\my_project --dst .\my_project_vault --exclude ".git,.vs,build"
+```
+
+* 默认加密扩展名（可通过 `--ext` 覆盖）：`.c,.cc,.cpp,.cxx,.h,.hpp,.hh,.hxx,.inl,.ixx`
+* 支持参数：`--chunk-log2=<12..20>`（默认 `16`，即 64 KiB）、`--jobs=<N>`（`0` 为自动并发）、`--key=<LVLT-V1-...>`、`--skip-encrypted`
+
+### 2. 密文校验与本地解密还原
+
+```powershell
+# 校验 LVLT 头部格式、HeaderMAC 与完整 STREAM 载荷
+llvm-vault.exe inspect --verify .\my_project_vault\src\main.cpp
+
+# 解密目录树还原明文工程
+llvm-vault.exe decrypt --src .\my_project_vault --dst .\my_project_plain
+```
+
+### 3. 云端 / VS 2022 (`ClangCL`) 透明解密 + `-mllvm` 混淆编译
+
+> **安全提示**：切勿将 `LLVM_VAULT_KEY` 写入系统或用户持久化环境变量（注册表），仅在当前构建会话中临时注入；多密钥轮换可用 `,` 或 `;` 分隔多条 `LVLT-V1-...` 密钥。
+
+**命令行 MSBuild（x64 / Win32 + 自定义混淆参数）**：
+
+在 `.vcxproj` 的 `<ClCompile><AdditionalOptions>` 中加入混淆选项（如 `-mllvm -irobf-cse -mllvm -irobf-fla -mllvm -irobf-indbr -mllvm -irobf-cie %(AdditionalOptions)`），然后传入对应的工具链安装目录：
+
+```bat
+set LLVM_VAULT_KEY=LVLT-V1-...
+
+:: 编译 x64（使用 x64 工具链 llvm-vault-23-bin）
+msbuild MyProject.vcxproj /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=ClangCL /p:LLVMInstallDir=E:\ToolChains\LLVM\llvm-vault-23-bin /p:LLVMToolsVersion=23
+
+:: 编译 Win32（使用 x86 工具链 llvm-vault-23-bin-win32）
+msbuild MyProject.vcxproj /p:Configuration=Release /p:Platform=Win32 /p:PlatformToolset=ClangCL /p:LLVMInstallDir=E:\ToolChains\LLVM\llvm-vault-23-bin-win32 /p:LLVMToolsVersion=23
+```
+
+**CMake + Ninja (`clang-cl` + `lld-link`)**：
+
+```powershell
+$env:LLVM_VAULT_KEY = "LVLT-V1-..."
+cmake -S .\my_project_vault -B .\build -G Ninja `
+  -DCMAKE_BUILD_TYPE=Release `
+  -DCMAKE_C_COMPILER=clang-cl.exe `
+  -DCMAKE_CXX_COMPILER=clang-cl.exe `
+  -DCMAKE_LINKER_TYPE=LLD `
+  -DCMAKE_CXX_FLAGS="-mllvm -irobf-cse -mllvm -irobf-fla -mllvm -irobf-indbr"
+cmake --build .\build
+```
+
+## 编译轻量级 Windows `/MT` 发行版 (x64 & Win32)
+
+如需自行编译脱离 VS 运行库依赖的静态 `/MT` 发行目录（包含 `clang`、`clang-cl`、`lld`、`llvm-vault` 等全部工具，无需额外第三方依赖库）：
+
+* 打开 **x64 Native Tools Command Prompt for VS 2022**（若需编译 Win32 工具链请使用 **x64_x86 Cross Tools Command Prompt**，即 `vcvarsamd64_x86.bat`）：
+
+```bat
+cmake -G Ninja -S llvm -B build-llvm-vault-23 ^
+  -DCMAKE_BUILD_TYPE=Release ^
+  -DCMAKE_INSTALL_PREFIX=E:\ToolChains\LLVM\llvm-vault-23-bin ^
+  -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded ^
+  -DCMAKE_C_FLAGS="/DWIN32 /D_WINDOWS /utf-8" ^
+  -DCMAKE_CXX_FLAGS="/DWIN32 /D_WINDOWS /EHsc /utf-8" ^
+  -DLLVM_ENABLE_PROJECTS="clang;lld" ^
+  -DLLVM_TARGETS_TO_BUILD="X86" ^
+  -DLLVM_BUILD_LLVM_C_DYLIB=ON ^
+  -DLLVM_ENABLE_ASSERTIONS=OFF ^
+  -DLLVM_ENABLE_DIA_SDK=OFF ^
+  -DLLVM_INSTALL_TOOLCHAIN_ONLY=OFF ^
+  -DLLVM_INCLUDE_TESTS=OFF
+
+cmake --build build-llvm-vault-23
+cmake --install build-llvm-vault-23
+```
+
+> 如需运行 Vault 单元测试与端到端回归测试，可将 `-DLLVM_INCLUDE_TESTS=ON` 后构建 `SupportTests`、`clang`、`lld`、`llvm-vault`、`FileCheck`、`not`、`count`，运行 `SupportTests.exe --gtest_filter="Vault*:VirtualFileSystem*"` 及 `llvm-lit.py clang/test/VFS llvm/test/tools/llvm-vault/cli.test`。
 
 对比于goron的改进：
 
@@ -385,18 +439,10 @@ Thanks to [JetBrains](https://www.jetbrains.com/?from=KomiMoe) for providing fre
 
 [<img src="https://resources.jetbrains.com/storage/products/company/brand/logos/ReSharperCPP_icon.png" alt="ReSharper C++ logo." width=200>](https://www.jetbrains.com/resharper-cpp/?from=KomiMoe)
 
-## Star History
-
-<a href="https://star-history.dera.page/#komimoe/Arkari&Date">
- <picture>
-   <source media="(prefers-color-scheme: dark)" srcset="https://star-history.dera.page/svg?repos=komimoe/Arkari&type=Date&theme=dark" />
-   <source media="(prefers-color-scheme: light)" srcset="https://star-history.dera.page/svg?repos=komimoe/Arkari&type=Date" />
-   <img alt="Star History Chart" src="https://star-history.dera.page/svg?repos=komimoe/Arkari&type=Date" />
- </picture>
-</a>
-
 ## 参考资源
 
+- [FiloSottile/age](https://github.com/FiloSottile/age)
+- [Arkari](https://github.com/KomiMoe/Arkari)
 - [Goron](https://github.com/amimo/goron)
 - [Hikari](https://github.com/HikariObfuscator/Hikari)
 - [ollvm](https://github.com/obfuscator-llvm/obfuscator)

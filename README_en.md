@@ -1,55 +1,26 @@
-<h1 align="center">Arkari Just ARKARI</br>
-</h1>
-<table align="center">
-  <tr>
-    <td align="center">
-      <a href="https://qm.qq.com/q/ZBra3aCswY">
-        <img src="./assets/qrcode_1775907901061.jpg" alt="Arkari 动漫角色交流群二维码" width="160" />
-      </a>
-    </td>
-        <td align="center">
-      <a href="https://t.me/llvm_arkari">
-        <img src="https://img.shields.io/badge/Telegram-Group-58EFF2?style=for-the-badge&logo=telegram&logoColor=white" alt="加入Telegram群组" />
-      </a>
-      <br />
-      <a href="https://discord.gg/f5nDYjsrKZ">
-        <img src="https://img.shields.io/badge/Discord-Server-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="加入Discord群组" />
-      </a>
-      <br />
-      <a href="https://qm.qq.com/q/ZBra3aCswY">
-        <img src="https://img.shields.io/badge/QQ%E7%BE%A4-795322920-12B7F5?style=for-the-badge&logo=tencentqq&logoColor=white" alt="加入QQ群聊" />
-      </a>
-      <br />
-      <a href="https://codextopapi.com/">
-        <img src="https://img.shields.io/badge/[AD]AI intelligent agent provider-QQGroup 441337845-12B7F5?style=for-the-badge&logo=tencentqq&logoColor=white" alt="" />
-      </a>
-      <br />
-    </td>
-  </tr>
-</table>
+<h1 align="center">LLVM Vault (<code>llvm-vault</code>)</h1>
 
 <p align="center">
- <a href="https://github.com/komimoe/Arkari/issues">
-  <img src="https://img.shields.io/github/issues/komimoe/Arkari?colorA=363a4f&colorB=e6b2cc&style=for-the-badge"/> 
- </a>
- <a href="https://github.com/komimoe/Arkari/network/members">
-  <img src="https://img.shields.io/github/forks/komimoe/Arkari?colorA=363a4f&colorB=e6b2cc&style=for-the-badge"/> 
- </a>  
- <a href="https://github.com/komimoe/Arkari/stargazers">
-  <img src="https://img.shields.io/github/stars/komimoe/Arkari?colorA=363a4f&colorB=e6b2cc&style=for-the-badge"/> 
- </a>
- <a href="https://github.com/komimoe/Arkari/LICENSE">
-  <img src="https://img.shields.io/github/license/komimoe/Arkari?colorA=363a4f&colorB=e6b2cc&style=for-the-badge"/> 
- </a>
+  <a href="./README.md">中文</a> ·
+  <a href="./docs/LLVM_VAULT_DESIGN.md">Design Spec (ZH)</a>
 </p>
-<p align="center">
- <a href="./README.md">
-  <img src="https://img.shields.io/badge/README-%E4%B8%AD%E6%96%87-blue.svg?colorA=161b1d&colorB=20afdf&style=for-the-badge" alt="Read in Chinese"/>
- </a>
-</p>
-<h3 align="center">Yet another LLVM-based obfuscator derived from Goron</h3>
+
+<h3 align="center">Transparent Encrypted Source Compilation (LVLT v1) &amp; Code Obfuscation Toolchain Based on Arkari (LLVM 23.1.1)</h3>
 
 ## Introduction
+
+**LLVM Vault** extends [Arkari](https://github.com/KomiMoe/Arkari) (LLVM 23.1.1) with an in-memory transparent source decryption engine (**`LVLT v1`**) in `llvm::vfs` and a companion CLI (`llvm-vault`), keeping plaintext source code off remote build disks while preserving full LLVM IR obfuscation support.
+
+### Core Addition: `llvm-vault` Transparent Source Encryption & Decryption (`LVLT v1`)
+
+See [docs/LLVM_VAULT_DESIGN.md](./docs/LLVM_VAULT_DESIGN.md) for the full design specification.
+
+- **Plaintext Never Touches Build Disks**: Encrypt source trees locally with `llvm-vault encrypt` (preserving `.cpp` / `.h` extensions so build files remain unchanged). During compilation, `llvm::vfs::VaultFileSystem` (wrapping `getRealFileSystem()` and `createPhysicalFileSystem()`) decrypts ciphertext directly into memory (`VaultMemoryBuffer`), wiping plaintext on destruction (`SecureZeroMemory` on Windows, anti-DSE erasure on Unix).
+- **Standalone `LVLT v1` Format**: Inspired by [FiloSottile/age](https://github.com/FiloSottile/age) (**64 KiB STREAM chunking + RFC 8439 ChaCha20-Poly1305 AEAD + final-chunk flag**), isolated via a fixed 128-byte binary header (PNG-style non-ASCII magic `\x89LVLT\r\n\x1a`, exact `PlaintextSize`, 8B `KeyId`, 32B `FileSalt`, 16B `StreamNonce`, 32B `HeaderMAC`), LLVM SIMD **BLAKE3-Keyed** KDF/header MAC, and `HeaderMAC` bound into `StreamKey` derivation so `age` cannot decrypt LVLT files.
+- **High Performance & Zero Overhead Passthrough**: Zero overhead when `LLVM_VAULT_KEY` is unset; single-read passthrough for `< 144`-byte and plaintext headers; runtime CPUID dispatch for ChaCha20-Poly1305 (AVX2 8-block / SSE2 4-block on x86_64, NEON on AArch64, portable C++17 fallback).
+- **Full `-mllvm` Obfuscation & VS 2022 `ClangCL` Support**: Available for both `x64` and `x86 (Win32)` toolchains, supporting all Arkari `-mllvm -irobf-*` flags on encrypted sources and comma/semicolon-separated multi-key rotation via `LLVM_VAULT_KEY`.
+
+### Obfuscation Features (Arkari)
 
 Supported features:
 
@@ -64,6 +35,66 @@ Supported features:
 - Microsoft CXXABI RTTI Name Eraser (experimental) [requires a configuration file path and a `randomSeed` field in that file (32 bytes; pad with 0 if shorter, truncate if longer)] (`-mllvm -irobf-rtti`) (Win64-MT-20.1.7-obf1.7.0 or later)
 - All features (`-mllvm -irobf-indbr -mllvm -irobf-icall -mllvm -irobf-indgv -mllvm -irobf-cse -mllvm -irobf-fla -mllvm -irobf-cie -mllvm -irobf-cfe -mllvm -irobf-rtti`)
 - Or manage via a configuration file (`-mllvm -arkari-cfg="Configuration file path|Your config path"`) (Win64-MT-20.1.7-obf1.7.0 or later)
+
+## `llvm-vault` Usage
+
+### 1. Local Key Generation & Source Tree Encryption
+
+```powershell
+# 1) Generate a 256-bit master key (LVLT-V1-<64 hex chars>; pass -q to print key only)
+llvm-vault.exe keygen
+
+# 2) Set session key and encrypt source directory (preserves filenames and copies project/asset files)
+$env:LLVM_VAULT_KEY = "LVLT-V1-..."
+llvm-vault.exe encrypt --src .\my_project --dst .\my_project_vault --exclude ".git,.vs,build"
+```
+
+* Default encrypted extensions (override via `--ext`): `.c,.cc,.cpp,.cxx,.h,.hpp,.hh,.hxx,.inl,.ixx`
+* Options: `--chunk-log2=<12..20>` (default `16`, i.e. 64 KiB), `--jobs=<N>` (`0`=auto), `--key=<LVLT-V1-...>`, `--skip-encrypted`
+
+### 2. Verification & Decryption
+
+```powershell
+llvm-vault.exe inspect --verify .\my_project_vault\src\main.cpp
+llvm-vault.exe decrypt --src .\my_project_vault --dst .\my_project_plain
+```
+
+### 3. VS 2022 (`ClangCL`) & Obfuscated Builds
+
+> **Security note**: Inject `LLVM_VAULT_KEY` only into the ephemeral build process environment rather than persistent system/user registry environment variables. Multiple comma- or semicolon-separated `LVLT-V1-...` keys are supported for key rotation.
+
+```bat
+set LLVM_VAULT_KEY=LVLT-V1-...
+
+:: x64 build
+msbuild MyProject.vcxproj /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=ClangCL /p:LLVMInstallDir=E:\ToolChains\LLVM\llvm-vault-23-bin /p:LLVMToolsVersion=23
+
+:: Win32 (x86) build
+msbuild MyProject.vcxproj /p:Configuration=Release /p:Platform=Win32 /p:PlatformToolset=ClangCL /p:LLVMInstallDir=E:\ToolChains\LLVM\llvm-vault-23-bin-win32 /p:LLVMToolsVersion=23
+```
+
+## Building Standalone Windows `/MT` Toolchains (x64 & Win32)
+
+From an **x64 Native Tools Command Prompt for VS 2022** (or **x64_x86 Cross Tools Command Prompt** / `vcvarsamd64_x86.bat` for Win32):
+
+```bat
+cmake -G Ninja -S llvm -B build-llvm-vault-23 ^
+  -DCMAKE_BUILD_TYPE=Release ^
+  -DCMAKE_INSTALL_PREFIX=E:\ToolChains\LLVM\llvm-vault-23-bin ^
+  -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded ^
+  -DCMAKE_C_FLAGS="/DWIN32 /D_WINDOWS /utf-8" ^
+  -DCMAKE_CXX_FLAGS="/DWIN32 /D_WINDOWS /EHsc /utf-8" ^
+  -DLLVM_ENABLE_PROJECTS="clang;lld" ^
+  -DLLVM_TARGETS_TO_BUILD="X86" ^
+  -DLLVM_BUILD_LLVM_C_DYLIB=ON ^
+  -DLLVM_ENABLE_ASSERTIONS=OFF ^
+  -DLLVM_ENABLE_DIA_SDK=OFF ^
+  -DLLVM_INSTALL_TOOLCHAIN_ONLY=OFF ^
+  -DLLVM_INCLUDE_TESTS=OFF
+
+cmake --build build-llvm-vault-23
+cmake --install build-llvm-vault-23
+```
 
 Improvements over Goron:
 
@@ -380,18 +411,10 @@ Thanks to [JetBrains](https://www.jetbrains.com/?from=KomiMoe) for providing fre
 
 [<img src="https://resources.jetbrains.com/storage/products/company/brand/logos/ReSharperCPP_icon.png" alt="ReSharper C++ logo." width=200>](https://www.jetbrains.com/resharper-cpp/?from=KomiMoe)
 
-## Star History
-
-<a href="https://star-history.dera.page/#komimoe/Arkari&Date">
- <picture>
-   <source media="(prefers-color-scheme: dark)" srcset="https://star-history.dera.page/svg?repos=komimoe/Arkari&type=Date&theme=dark" />
-   <source media="(prefers-color-scheme: light)" srcset="https://star-history.dera.page/svg?repos=komimoe/Arkari&type=Date" />
-   <img alt="Star History Chart" src="https://star-history.dera.page/svg?repos=komimoe/Arkari&type=Date" />
- </picture>
-</a>
-
 ## References
 
+- [FiloSottile/age](https://github.com/FiloSottile/age)
+- [Arkari](https://github.com/KomiMoe/Arkari)
 - [Goron](https://github.com/amimo/goron)
 - [Hikari](https://github.com/HikariObfuscator/Hikari)
 - [ollvm](https://github.com/obfuscator-llvm/obfuscator)
