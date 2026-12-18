@@ -40,8 +40,9 @@ endif()
 if( WIN32 )
   # libuuid required for FOLDERID_Profile usage in lib/Support/Windows/Path.inc.
   # advapi32 required for CryptAcquireContextW in lib/Support/Windows/Path.inc.
+  # bcrypt required for BCryptGenRandom in lib/Support/Vault/VaultCrypto.cpp.
   # ntdll required for RtlGetLastNtStatus in lib/Support/ErrorHandling.cpp.
-  set(system_libs ${system_libs} psapi shell32 ole32 uuid advapi32 ws2_32 ntdll)
+  set(system_libs ${system_libs} psapi shell32 ole32 uuid advapi32 bcrypt ws2_32 ntdll)
   if( HAVE_WINDOWS_ICU )
     list(APPEND system_libs icu)
   endif()
@@ -141,6 +142,7 @@ if (UNIX AND "${CMAKE_SYSTEM_NAME}" MATCHES "AIX")
 endif()
 
 add_subdirectory(BLAKE3)
+add_subdirectory(Vault)
 
 add_llvm_component_library(LLVMSupport
   ABIBreak.cpp
@@ -304,6 +306,7 @@ add_llvm_component_library(LLVMSupport
 
   ${ALLOCATOR_FILES}
   $<TARGET_OBJECTS:LLVMSupportBlake3>
+  $<TARGET_OBJECTS:LLVMSupportVault>
 
 # System
   Atomic.cpp

@@ -1,0 +1,34 @@
+# RUN: rm -rf %t && mkdir -p %t/src/sub %t/empty_src
+# RUN: echo 'int foo() { return 1; }' > %t/src/main.cpp
+# RUN: echo 'copy-only' > %t/src/sub/note.txt
+#
+# 1) keygen output format:
+# RUN: llvm-vault keygen | FileCheck %s --check-prefix=KEYGEN
+# KEYGEN: Key   : LVLT-V1-
+# KEYGEN: KeyID :
+#
+# 2) encrypt directory (custom chunk-log2=12) + inspect --verify + decrypt:
+# RUN: env LLVM_VAULT_KEY=LVLT-V1-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef llvm-vault encrypt --src %t/src --dst %t/enc --chunk-log2 12
+# RUN: env LLVM_VAULT_KEY=LVLT-V1-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef llvm-vault inspect --verify %t/enc/main.cpp | FileCheck %s --check-prefix=INSPECT
+# INSPECT: Format        : LVLT v1
+# INSPECT: ChunkSize     : 4096 bytes (2^12)
+# INSPECT: HeaderMAC     : OK
+# INSPECT: Payload       : OK
+#
+# 3) --skip-encrypted copies already encrypted files, without it fails:
+# RUN: env LLVM_VAULT_KEY=LVLT-V1-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef not llvm-vault encrypt --src %t/enc --dst %t/reenc 2>&1 | FileCheck %s --check-prefix=ALREADY
+# ALREADY: already LVLT encrypted
+# RUN: env LLVM_VAULT_KEY=LVLT-V1-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef llvm-vault encrypt --src %t/enc --dst %t/reenc --skip-encrypted
+#
+# 4) Empty directory encryption succeeds and creates dst:
+# RUN: env LLVM_VAULT_KEY=LVLT-V1-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef llvm-vault encrypt --src %t/empty_src --dst %t/empty_dst
+# RUN: test -d %t/empty_dst
+#
+# 5) Nested dst inside src must be rejected:
+# RUN: env LLVM_VAULT_KEY=LVLT-V1-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef not llvm-vault encrypt --src %t/src --dst %t/src/nested 2>&1 | FileCheck %s --check-prefix=NESTED
+# NESTED: cannot be inside source directory
+#
+# 6) decrypt restores exact plaintext:
+# RUN: env LLVM_VAULT_KEY=LVLT-V1-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef llvm-vault decrypt --src %t/enc --dst %t/dec
+# RUN: diff -u %t/src/main.cpp %t/dec/main.cpp
+# RUN: diff -u %t/src/sub/note.txt %t/dec/sub/note.txt

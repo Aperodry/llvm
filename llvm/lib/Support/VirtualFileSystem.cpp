@@ -36,6 +36,7 @@
 #include "llvm/Support/Path.h"
 #include "llvm/Support/SMLoc.h"
 #include "llvm/Support/SourceMgr.h"
+#include "llvm/Support/VaultFileSystem.h"
 #include "llvm/Support/YAMLParser.h"
 #include "llvm/Support/raw_ostream.h"
 #include <atomic>
@@ -421,7 +422,13 @@ void RealFileSystem::printImpl(raw_ostream &OS, PrintType Type,
 
 IntrusiveRefCntPtr<FileSystem> vfs::getRealFileSystem() {
   static IntrusiveRefCntPtr<FileSystem> FS =
-      makeIntrusiveRefCnt<RealFileSystem>(true);
+      []() -> IntrusiveRefCntPtr<FileSystem> {
+    IntrusiveRefCntPtr<FileSystem> Base =
+        makeIntrusiveRefCnt<RealFileSystem>(true);
+    if (const vault::VaultKeyRing *Keys = getProcessVaultKeyRing())
+      return createVaultFileSystem(std::move(Base), *Keys);
+    return Base;
+  }();
   sys::sandbox::violationIfEnabled();
 
   return FS;
@@ -430,6 +437,10 @@ IntrusiveRefCntPtr<FileSystem> vfs::getRealFileSystem() {
 std::unique_ptr<FileSystem> vfs::createPhysicalFileSystem() {
   sys::sandbox::violationIfEnabled();
 
+  if (const vault::VaultKeyRing *Keys = getProcessVaultKeyRing()) {
+    auto Base = makeIntrusiveRefCnt<RealFileSystem>(false);
+    return createVaultFileSystemUnique(std::move(Base), *Keys);
+  }
   return std::make_unique<RealFileSystem>(false);
 }
 

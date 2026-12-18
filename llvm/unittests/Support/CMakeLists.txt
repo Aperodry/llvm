@@ -106,6 +106,8 @@ add_llvm_unittest(SupportTests
   TrailingObjectsTest.cpp
   UnicodeTest.cpp
   UTCTimeTest.cpp
+  VaultCryptoTest.cpp
+  VaultFileSystemTest.cpp
   VersionTupleTest.cpp
   VirtualFileSystemTest.cpp
   VirtualOutputBackendTest.cpp
