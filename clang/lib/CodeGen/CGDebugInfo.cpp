@@ -54,6 +54,7 @@
 #include "llvm/Support/SHA1.h"
 #include "llvm/Support/SHA256.h"
 #include "llvm/Support/TimeProfiler.h"
+#include "llvm/Support/VaultCrypto.h"
 #include <cstdint>
 #include <optional>
 using namespace clang;
@@ -577,6 +578,8 @@ std::optional<StringRef> CGDebugInfo::getSource(const SourceManager &SM,
   StringRef Source = SM.getBufferData(FID, &SourceInvalid);
 
   if (SourceInvalid)
+    return std::nullopt;
+  if (llvm::vault::isVaultBufferProtected(Source))
     return std::nullopt;
 
   return Source;

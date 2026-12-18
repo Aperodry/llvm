@@ -67,6 +67,8 @@ clang_target_link_libraries(clang
   clangSerialization
   )
 
+target_link_libraries(clang PRIVATE $<BUILD_INTERFACE:LLVMVaultDecrypt>)
+
 if(WIN32 AND NOT CYGWIN)
   # Prevent versioning if the buildhost is targeting for Win32.
 else()

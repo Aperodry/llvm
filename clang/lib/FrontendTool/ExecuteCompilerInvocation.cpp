@@ -32,6 +32,7 @@
 #include "llvm/Support/BuryPointer.h"
 #include "llvm/Support/DynamicLibrary.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/VaultCrypto.h"
 
 #if CLANG_ENABLE_CIR
 #include "mlir/IR/AsmState.h"
@@ -45,6 +46,34 @@ using namespace clang;
 using namespace llvm::opt;
 
 namespace clang {
+
+static bool shouldDenyVaultDecryption(const FrontendOptions &FEOpts,
+                                      const CodeGenOptions &CGOpts) {
+  switch (FEOpts.ProgramAction) {
+  case frontend::ASTDeclList:
+  case frontend::ASTDump:
+  case frontend::ASTPrint:
+  case frontend::ASTView:
+  case frontend::DumpRawTokens:
+  case frontend::DumpTokens:
+  case frontend::EmitAssembly:
+  case frontend::EmitCIR:
+  case frontend::EmitHTML:
+  case frontend::EmitLLVM:
+  case frontend::ExtractAPI:
+  case frontend::PrintDependencyDirectivesSourceMinimizerOutput:
+  case frontend::PrintPreamble:
+  case frontend::PrintPreprocessedInput:
+  case frontend::RewriteMacros:
+  case frontend::RewriteObjC:
+  case frontend::RewriteTest:
+    return true;
+  case frontend::EmitBC:
+    return !(CGOpts.PrepareForLTO || CGOpts.PrepareForThinLTO);
+  default:
+    return false;
+  }
+}
 
 static std::unique_ptr<FrontendAction>
 CreateFrontendBaseAction(CompilerInstance &CI) {
@@ -316,6 +345,9 @@ bool ExecuteCompilerInvocation(CompilerInstance *Clang) {
   std::unique_ptr<FrontendAction> Act(CreateFrontendAction(*Clang));
   if (!Act)
     return false;
+  llvm::vault::ScopedDenyVaultDecryption VaultDenyGuard(
+      shouldDenyVaultDecryption(Clang->getFrontendOpts(),
+                                Clang->getCodeGenOpts()));
   bool Success = Clang->ExecuteAction(*Act);
   if (Clang->getFrontendOpts().DisableFree)
     llvm::BuryPointer(std::move(Act));

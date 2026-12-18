@@ -1,40 +1,44 @@
+// Zero-key LVLT v2 transparent decryption: mixed plaintext/encrypted headers,
+// empty 0B encrypted header/TU, line-number preservation, -verify diagnostics,
+// and preserved -flto bitcode generation.
+//
 // RUN: rm -rf %t && split-file %s %t
-// RUN: env LLVM_VAULT_KEY=LVLT-V1-000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f llvm-vault encrypt --src %t/k1_src --dst %t/enc
-// RUN: env LLVM_VAULT_KEY=LVLT-V1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa llvm-vault encrypt --src %t/k2_src --dst %t/enc
+// RUN: llvm-vault encrypt --src %t/enc_src --dst %t/enc
 // RUN: cp %t/plain_src/plain.hpp %t/enc/plain.hpp
 //
-// Multi-key rotation + mixed plaintext/encrypted headers + empty 0B encrypted header + line/diagnostic accuracy:
-// RUN: env LLVM_VAULT_KEY="LVLT-V1-000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f;LVLT-V1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" %clang_cc1 -std=c++17 -I %t/enc -fsyntax-only -ast-dump %t/enc/main.cpp | FileCheck %s
-// RUN: env LLVM_VAULT_KEY="LVLT-V1-000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f;LVLT-V1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" %clang_cc1 -std=c++17 -I %t/enc -fsyntax-only -verify %t/enc/diag.cpp
-// RUN: env LLVM_VAULT_KEY=LVLT-V1-000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f %clang_cc1 -std=c++17 -fsyntax-only %t/enc/empty_tu.cpp
-// RUN: not %clang_cc1 -std=c++17 -I %t/enc -fsyntax-only %t/enc/main.cpp 2>&1 | FileCheck %s --check-prefix=NOKEY
+// 1) Mixed plaintext/encrypted compilation without any environment variables:
+// RUN: %clang_cc1 -std=c++17 -I %t/enc -fsyntax-only %t/enc/main.cpp
+// RUN: %clang_cc1 -std=c++17 -I %t/enc -fsyntax-only -verify %t/enc/diag.cpp
+// RUN: %clang_cc1 -std=c++17 -fsyntax-only %t/enc/empty_tu.cpp
+//
+// 2) Full/Thin LTO bitcode emission remains fully supported on encrypted files:
+// RUN: %clang_cc1 -triple x86_64-pc-windows-msvc -std=c++17 -I %t/enc -flto=thin -emit-llvm-bc -o %t/main_thin.bc %t/enc/main.cpp
+// RUN: %clang_cc1 -triple x86_64-pc-windows-msvc -std=c++17 -I %t/enc -flto=full -emit-llvm-bc -o %t/main_full.bc %t/enc/main.cpp
+// RUN: test -s %t/main_thin.bc
+// RUN: test -s %t/main_full.bc
 
-// CHECK: FunctionDecl {{.*}} entry 'int ()'
-// CHECK: IntegerLiteral {{.*}} 142
-// NOKEY: error:
-
-//--- k1_src/inc/part1.hpp
+//--- enc_src/inc/part1.hpp
 #pragma once
 constexpr int Part1Val = 42;
 
-//--- k1_src/inc/empty.hpp
-//--- k1_src/empty_tu.cpp
-//--- k1_src/diag.cpp
+//--- enc_src/inc/part2.hpp
+#pragma once
+constexpr int Part2Val = 90;
+
+//--- enc_src/inc/empty.hpp
+//--- enc_src/empty_tu.cpp
+//--- enc_src/diag.cpp
 #include "inc/part1.hpp"
 static_assert(__LINE__ == 2, "line numbering preserved");
 int badFunc() {
   return unknown_symbol_here; // expected-error {{use of undeclared identifier 'unknown_symbol_here'}}
 }
 
-//--- k2_src/inc/part2.hpp
-#pragma once
-constexpr int Part2Val = 90;
-
 //--- plain_src/plain.hpp
 #pragma once
 constexpr int PlainVal = 10;
 
-//--- k2_src/main.cpp
+//--- enc_src/main.cpp
 #include "inc/empty.hpp"
 #include "inc/part1.hpp"
 #include "inc/part2.hpp"

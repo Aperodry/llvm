@@ -133,7 +133,7 @@ add_llvm_unittest(SupportTests
 
 add_subdirectory(LSP)
 
-target_link_libraries(SupportTests PRIVATE LLVMTestingSupport)
+target_link_libraries(SupportTests PRIVATE LLVMTestingSupport $<BUILD_INTERFACE:LLVMVaultDecrypt>)
 
 # Disable all warning for AlignOfTest.cpp,
 # as it does things intentionally, and there is no reliable way of

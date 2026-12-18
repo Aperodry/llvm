@@ -1,34 +1,37 @@
-# RUN: rm -rf %t && mkdir -p %t/src/sub %t/empty_src
+# RUN: rm -rf %t && mkdir -p %t/src/sub %t/src/ignored_dir %t/empty_src
 # RUN: echo 'int foo() { return 1; }' > %t/src/main.cpp
+# RUN: echo '#define RES_ID 101' > %t/src/app_resources.hpp
 # RUN: echo 'copy-only' > %t/src/sub/note.txt
+# RUN: echo 'int skipped = 0;' > %t/src/ignored_dir/skip.cpp
 #
-# 1) keygen output format:
-# RUN: llvm-vault keygen | FileCheck %s --check-prefix=KEYGEN
-# KEYGEN: Key   : LVLT-V1-
-# KEYGEN: KeyID :
+# 1) Legacy external-key commands (keygen, decrypt, --key) must not exist:
+# RUN: not llvm-vault keygen 2>&1 | FileCheck %s --check-prefix=NOLEGACY
+# RUN: not llvm-vault decrypt --src %t/src --dst %t/out 2>&1 | FileCheck %s --check-prefix=NOLEGACY
+# RUN: not llvm-vault encrypt --key LVLT-V1-00 --src %t/src --dst %t/out 2>&1 | FileCheck %s --check-prefix=NOLEGACY
+# NOLEGACY: Unknown {{subcommand|command line argument}}
 #
-# 2) encrypt directory (custom chunk-log2=12) + inspect --verify + decrypt:
-# RUN: env LLVM_VAULT_KEY=LVLT-V1-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef llvm-vault encrypt --src %t/src --dst %t/enc --chunk-log2 12
-# RUN: env LLVM_VAULT_KEY=LVLT-V1-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef llvm-vault inspect --verify %t/enc/main.cpp | FileCheck %s --check-prefix=INSPECT
-# INSPECT: Format        : LVLT v1
+# 2) Zero-key directory encryption with --exclude and --exclude-file + inspect:
+# RUN: llvm-vault encrypt --src %t/src --dst %t/enc --chunk-log2 12 --exclude ignored_dir --exclude-file '*_resources.hpp'
+# RUN: not test -e %t/enc/ignored_dir/skip.cpp
+# RUN: diff -u %t/src/app_resources.hpp %t/enc/app_resources.hpp
+# RUN: diff -u %t/src/sub/note.txt %t/enc/sub/note.txt
+# RUN: llvm-vault inspect %t/enc/main.cpp | FileCheck %s --check-prefix=INSPECT
+# INSPECT: Format        : LVLT v2
+# INSPECT: Flags         : 0x0100
+# INSPECT: Cipher        : X25519 + BLAKE3 + ChaCha20-Poly1305 STREAM (0x02)
 # INSPECT: ChunkSize     : 4096 bytes (2^12)
-# INSPECT: HeaderMAC     : OK
-# INSPECT: Payload       : OK
+# INSPECT: ToolchainId   : {{[0-9a-f]+}} (MATCH)
+# INSPECT: ActualSize    : {{[0-9]+}} bytes (Expected {{[0-9]+}} - OK)
 #
-# 3) --skip-encrypted copies already encrypted files, without it fails:
-# RUN: env LLVM_VAULT_KEY=LVLT-V1-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef not llvm-vault encrypt --src %t/enc --dst %t/reenc 2>&1 | FileCheck %s --check-prefix=ALREADY
+# 3) --skip-encrypted copies already encrypted files; without it fails:
+# RUN: not llvm-vault encrypt --src %t/enc --dst %t/reenc 2>&1 | FileCheck %s --check-prefix=ALREADY
 # ALREADY: already LVLT encrypted
-# RUN: env LLVM_VAULT_KEY=LVLT-V1-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef llvm-vault encrypt --src %t/enc --dst %t/reenc --skip-encrypted
+# RUN: llvm-vault encrypt --src %t/enc --dst %t/reenc --skip-encrypted --exclude-file '*_resources.hpp'
 #
 # 4) Empty directory encryption succeeds and creates dst:
-# RUN: env LLVM_VAULT_KEY=LVLT-V1-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef llvm-vault encrypt --src %t/empty_src --dst %t/empty_dst
+# RUN: llvm-vault encrypt --src %t/empty_src --dst %t/empty_dst
 # RUN: test -d %t/empty_dst
 #
 # 5) Nested dst inside src must be rejected:
-# RUN: env LLVM_VAULT_KEY=LVLT-V1-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef not llvm-vault encrypt --src %t/src --dst %t/src/nested 2>&1 | FileCheck %s --check-prefix=NESTED
+# RUN: not llvm-vault encrypt --src %t/src --dst %t/src/nested 2>&1 | FileCheck %s --check-prefix=NESTED
 # NESTED: cannot be inside source directory
-#
-# 6) decrypt restores exact plaintext:
-# RUN: env LLVM_VAULT_KEY=LVLT-V1-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef llvm-vault decrypt --src %t/enc --dst %t/dec
-# RUN: diff -u %t/src/main.cpp %t/dec/main.cpp
-# RUN: diff -u %t/src/sub/note.txt %t/dec/sub/note.txt

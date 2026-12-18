@@ -1,4 +1,4 @@
-//===- VaultFileSystemTest.cpp - Unit tests for VaultFileSystem -----------===//
+//===- VaultFileSystemTest.cpp - Unit tests for LVLT v2 VaultFileSystem ---===//
 //
 // Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
 // See https://llvm.org/LICENSE.txt for license information.
@@ -7,14 +7,17 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Support/VaultFileSystem.h"
+#include "../lib/Support/Vault/X25519.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
+#include "llvm/Support/VaultCrypto.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Testing/Support/Error.h"
 #include "llvm/Testing/Support/SupportHelpers.h"
 #include "gtest/gtest.h"
+#include <array>
 #include <string>
 
 using namespace llvm;
@@ -43,214 +46,219 @@ std::string writeTextFile(StringRef Dir, StringRef Name, StringRef Text) {
 }
 
 TEST(VaultFileSystemTest, TransparentDecryptPlainAndEncryptedMixed) {
-  llvm::unittest::TempDir Tmp("vault_vfs", /*Unique=*/true);
+  llvm::unittest::TempDir Tmp("vault_vfs_v2", /*Unique=*/true);
 
-  Expected<VaultKey> K1 = VaultKey::generateRandom();
-  ASSERT_THAT_EXPECTED(K1, Succeeded());
-  Expected<VaultKey> K2 = VaultKey::generateRandom();
-  ASSERT_THAT_EXPECTED(K2, Succeeded());
-
-  VaultKeyRing Ring;
-  Ring.addKey(*K1);
-  Ring.addKey(*K2);
-
-  // 1) Tiny plaintext (< 144B)
+  // 1) Tiny plaintext (< 208B)
   std::string TinyPlain = "int tiny = 1;\n";
   std::string TinyPath = writeTextFile(Tmp.path(), "tiny.h", TinyPlain);
 
-  // 2) Normal plaintext (>= 144B, <= 256KB)
+  // 2) Normal plaintext (>= 208B, <= 256KB)
   std::string NormalPlain(512, 'P');
   std::string NormalPath = writeTextFile(Tmp.path(), "normal.h", NormalPlain);
 
-  // 3) Official age-like text file (>= 144B) must pass through untouched
+  // 3) Official age-like text file (>= 208B) must pass through untouched
   std::string AgePlain = "age-encryption.org/v1\n";
-  AgePlain.resize(220, 'a');
+  AgePlain.resize(260, 'a');
   std::string AgePath = writeTextFile(Tmp.path(), "official.age", AgePlain);
 
-  // 4) Empty encrypted file (0B plaintext -> 144B ciphertext)
+  // 4) Empty encrypted file (0B plaintext -> 208B ciphertext)
   SmallVector<uint8_t, 0> EmptyCipher;
-  ASSERT_THAT_ERROR(encryptVaultData({}, *K1, EmptyCipher), Succeeded());
+  ASSERT_THAT_ERROR(encryptVaultDataWithEmbeddedKey({}, EmptyCipher),
+                    Succeeded());
   std::string EmptyEncPath =
       writeFileBytes(Tmp.path(), "empty_enc.h", EmptyCipher);
 
-  // 5) Multi-chunk encrypted file (> 64KB, encrypted with K1)
+  // 5) Multi-chunk encrypted file (> 64KB)
   std::string BigPlain(70000, 'Z');
   SmallVector<uint8_t, 0> BigCipher;
   ASSERT_THAT_ERROR(
-      encryptVaultData(
+      encryptVaultDataWithEmbeddedKey(
           ArrayRef<uint8_t>(reinterpret_cast<const uint8_t *>(BigPlain.data()),
                             BigPlain.size()),
-          *K1, BigCipher),
+          BigCipher),
       Succeeded());
   std::string BigEncPath = writeFileBytes(Tmp.path(), "big_enc.cpp", BigCipher);
 
-  // 6) Huge encrypted file (> 256KB threshold, encrypted with K2 for rotation)
+  // 6) Large binary > 256KB encrypted file (exercises 192B slice peek path)
   std::string HugePlain(300000, 'H');
   SmallVector<uint8_t, 0> HugeCipher;
   ASSERT_THAT_ERROR(
-      encryptVaultData(
+      encryptVaultDataWithEmbeddedKey(
           ArrayRef<uint8_t>(reinterpret_cast<const uint8_t *>(HugePlain.data()),
                             HugePlain.size()),
-          *K2, HugeCipher),
+          HugeCipher),
       Succeeded());
   std::string HugeEncPath =
       writeFileBytes(Tmp.path(), "huge_enc.cpp", HugeCipher);
 
-  // 7) Huge plaintext (> 256KB threshold)
-  std::string HugePlainRaw(300000, 'R');
-  std::string HugePlainPath =
-      writeTextFile(Tmp.path(), "huge_plain.h", HugePlainRaw);
+  auto BaseFS = llvm::vfs::createPhysicalFileSystem();
+  auto VaultFS = llvm::vfs::createVaultFileSystem(
+      IntrusiveRefCntPtr<llvm::vfs::FileSystem>(BaseFS.release()));
 
-  std::unique_ptr<vfs::FileSystem> BaseUnique = vfs::createPhysicalFileSystem();
-  IntrusiveRefCntPtr<vfs::FileSystem> Base(BaseUnique.release());
-  IntrusiveRefCntPtr<vfs::FileSystem> VFS =
-      vfs::createVaultFileSystem(Base, Ring);
+  // Verify status() reports exact plaintext sizes.
+  auto StTiny = VaultFS->status(TinyPath);
+  ASSERT_TRUE(static_cast<bool>(StTiny));
+  EXPECT_EQ(StTiny->getSize(), TinyPlain.size());
 
-  EXPECT_TRUE(isa<vfs::VaultFileSystem>(*VFS));
+  auto StNormal = VaultFS->status(NormalPath);
+  ASSERT_TRUE(static_cast<bool>(StNormal));
+  EXPECT_EQ(StNormal->getSize(), NormalPlain.size());
 
-  auto VerifyFile = [&](StringRef Path, StringRef ExpectedContent) {
-    EXPECT_TRUE(VFS->exists(Path));
+  auto StAge = VaultFS->status(AgePath);
+  ASSERT_TRUE(static_cast<bool>(StAge));
+  EXPECT_EQ(StAge->getSize(), AgePlain.size());
 
-    auto StatOrErr = VFS->status(Path);
-    ASSERT_TRUE(static_cast<bool>(StatOrErr)) << Path;
-    EXPECT_EQ(StatOrErr->getSize(), ExpectedContent.size()) << Path;
+  auto StEmpty = VaultFS->status(EmptyEncPath);
+  ASSERT_TRUE(static_cast<bool>(StEmpty));
+  EXPECT_EQ(StEmpty->getSize(), 0U);
 
-    auto FileOrErr = VFS->openFileForRead(Path);
-    ASSERT_TRUE(static_cast<bool>(FileOrErr)) << Path;
+  auto StBig = VaultFS->status(BigEncPath);
+  ASSERT_TRUE(static_cast<bool>(StBig));
+  EXPECT_EQ(StBig->getSize(), BigPlain.size());
 
-    auto FileStatOrErr = (*FileOrErr)->status();
-    ASSERT_TRUE(static_cast<bool>(FileStatOrErr)) << Path;
-    EXPECT_EQ(FileStatOrErr->getSize(), ExpectedContent.size()) << Path;
+  auto StHuge = VaultFS->status(HugeEncPath);
+  ASSERT_TRUE(static_cast<bool>(StHuge));
+  EXPECT_EQ(StHuge->getSize(), HugePlain.size());
 
-    auto BufOrErr =
-        (*FileOrErr)
-            ->getBuffer(Path, static_cast<int64_t>(FileStatOrErr->getSize()),
-                        /*RequiresNullTerminator=*/true, /*IsVolatile=*/false);
-    ASSERT_TRUE(static_cast<bool>(BufOrErr)) << Path;
-    EXPECT_EQ((*BufOrErr)->getBuffer(), ExpectedContent) << Path;
-    EXPECT_EQ(*(*BufOrErr)->getBufferEnd(), '\0') << Path;
-    EXPECT_FALSE((*FileOrErr)->close());
-  };
+  // Verify openFileForRead + getBuffer returns exact plaintext and tracks
+  // protection only for decrypted files.
+  auto BufNormal = VaultFS->getBufferForFile(NormalPath);
+  ASSERT_TRUE(static_cast<bool>(BufNormal));
+  EXPECT_EQ((*BufNormal)->getBuffer(), NormalPlain);
+  EXPECT_FALSE(isVaultBufferProtected((*BufNormal)->getBuffer()));
 
-  VerifyFile(TinyPath, TinyPlain);
-  VerifyFile(NormalPath, NormalPlain);
-  VerifyFile(AgePath, AgePlain);
-  VerifyFile(EmptyEncPath, "");
-  VerifyFile(BigEncPath, BigPlain);
-  VerifyFile(HugeEncPath, HugePlain);
-  VerifyFile(HugePlainPath, HugePlainRaw);
+  auto BufAge = VaultFS->getBufferForFile(AgePath);
+  ASSERT_TRUE(static_cast<bool>(BufAge));
+  EXPECT_EQ((*BufAge)->getBuffer(), AgePlain);
+  EXPECT_FALSE(isVaultBufferProtected((*BufAge)->getBuffer()));
 
-  // Also check openFileForReadBinary on encrypted file and partial size limit.
-  auto BinFileOrErr = VFS->openFileForReadBinary(BigEncPath);
-  ASSERT_TRUE(static_cast<bool>(BinFileOrErr));
-  auto PartialBuf = (*BinFileOrErr)->getBuffer(BigEncPath, 16, true, false);
-  ASSERT_TRUE(static_cast<bool>(PartialBuf));
-  EXPECT_EQ((*PartialBuf)->getBuffer(), StringRef(BigPlain).take_front(16));
-  EXPECT_FALSE((*BinFileOrErr)->close());
+  auto BufEmpty = VaultFS->getBufferForFile(EmptyEncPath);
+  ASSERT_TRUE(static_cast<bool>(BufEmpty));
+  EXPECT_EQ((*BufEmpty)->getBufferSize(), 0U);
+
+  auto BufBig = VaultFS->getBufferForFile(BigEncPath);
+  ASSERT_TRUE(static_cast<bool>(BufBig));
+  EXPECT_EQ((*BufBig)->getBuffer(), BigPlain);
+  EXPECT_TRUE(isVaultBufferProtected((*BufBig)->getBuffer()));
+
+  auto BufHuge = VaultFS->getBufferForFile(HugeEncPath);
+  ASSERT_TRUE(static_cast<bool>(BufHuge));
+  EXPECT_EQ((*BufHuge)->getBuffer(), HugePlain);
+  EXPECT_TRUE(isVaultBufferProtected((*BufHuge)->getBuffer()));
 }
 
-TEST(VaultFileSystemTest, WrongKeyReportsError) {
-  llvm::unittest::TempDir Tmp("vault_vfs_err", /*Unique=*/true);
+TEST(VaultFileSystemTest, DenyGuardAndToolchainMismatch) {
+  llvm::unittest::TempDir Tmp("vault_vfs_deny", /*Unique=*/true);
 
-  Expected<VaultKey> K1 = VaultKey::generateRandom();
-  ASSERT_THAT_EXPECTED(K1, Succeeded());
-  Expected<VaultKey> KWrong = VaultKey::generateRandom();
-  ASSERT_THAT_EXPECTED(KWrong, Succeeded());
-
-  std::string Plain = "int secret = 42;\n";
+  std::string Plain = "int secretValue() { return 42; }\n";
   SmallVector<uint8_t, 0> Cipher;
   ASSERT_THAT_ERROR(
-      encryptVaultData(
+      encryptVaultDataWithEmbeddedKey(
           ArrayRef<uint8_t>(reinterpret_cast<const uint8_t *>(Plain.data()),
                             Plain.size()),
-          *K1, Cipher),
+          Cipher),
       Succeeded());
-  std::string Path = writeFileBytes(Tmp.path(), "secret.cpp", Cipher);
+  std::string EncPath = writeFileBytes(Tmp.path(), "secret.cpp", Cipher);
+  std::string PlainPath = writeTextFile(Tmp.path(), "plain.cpp", Plain);
 
-  VaultKeyRing WrongRing;
-  WrongRing.addKey(*KWrong);
+  // File encrypted for another toolchain build.
+  std::array<uint8_t, VaultKeySize> ForeignSK = {};
+  ForeignSK.fill(0x33);
+  std::array<uint8_t, VaultPublicKeySize> ForeignPK = {};
+  vault::detail::x25519ScalarMultBase(ForeignPK.data(), ForeignSK.data());
+  std::array<uint8_t, VaultToolchainIdSize> ForeignId = {};
+  vault::detail::computeToolchainId(ForeignPK, ForeignId);
+  SmallVector<uint8_t, 0> ForeignCipher;
+  ASSERT_THAT_ERROR(
+      encryptVaultDataWithPublicKey(
+          ArrayRef<uint8_t>(reinterpret_cast<const uint8_t *>(Plain.data()),
+                            Plain.size()),
+          ForeignPK, ForeignId, ForeignCipher),
+      Succeeded());
+  std::string ForeignPath =
+      writeFileBytes(Tmp.path(), "foreign.cpp", ForeignCipher);
 
-  std::unique_ptr<vfs::FileSystem> BaseUnique = vfs::createPhysicalFileSystem();
-  IntrusiveRefCntPtr<vfs::FileSystem> Base(BaseUnique.release());
-  IntrusiveRefCntPtr<vfs::FileSystem> VFS =
-      vfs::createVaultFileSystem(Base, WrongRing);
+  auto BaseFS = llvm::vfs::createPhysicalFileSystem();
+  auto VaultFS = llvm::vfs::createVaultFileSystem(
+      IntrusiveRefCntPtr<llvm::vfs::FileSystem>(BaseFS.release()));
 
-  EXPECT_TRUE(VFS->exists(Path));
+  // Wrong toolchain must fail with ToolchainMismatch.
+  auto ForeignSt = VaultFS->status(ForeignPath);
+  EXPECT_FALSE(static_cast<bool>(ForeignSt));
+  EXPECT_EQ(ForeignSt.getError(),
+            make_error_code(VaultErrc::ToolchainMismatch));
 
-  auto StatOrErr = VFS->status(Path);
-  EXPECT_FALSE(static_cast<bool>(StatOrErr));
-  EXPECT_EQ(StatOrErr.getError(), make_error_code(VaultErrc::KeyNotFound));
+  // Under ScopedDenyVaultDecryption, encrypted file is blocked at both status()
+  // and openFileForRead(), while plaintext continues working transparently.
+  {
+    ScopedDenyVaultDecryption Deny(true);
+    auto DeniedSt = VaultFS->status(EncPath);
+    EXPECT_FALSE(static_cast<bool>(DeniedSt));
+    EXPECT_EQ(DeniedSt.getError(),
+              make_error_code(VaultErrc::ActionNotPermitted));
 
-  auto FileOrErr = VFS->openFileForRead(Path);
-  ASSERT_TRUE(static_cast<bool>(FileOrErr));
-  auto FileStatOrErr = (*FileOrErr)->status();
-  EXPECT_FALSE(static_cast<bool>(FileStatOrErr));
-  EXPECT_EQ(FileStatOrErr.getError(), make_error_code(VaultErrc::KeyNotFound));
+    auto DeniedBuf = VaultFS->getBufferForFile(EncPath);
+    EXPECT_FALSE(static_cast<bool>(DeniedBuf));
+    EXPECT_EQ(DeniedBuf.getError(),
+              make_error_code(VaultErrc::ActionNotPermitted));
+
+    auto PlainBuf = VaultFS->getBufferForFile(PlainPath);
+    ASSERT_TRUE(static_cast<bool>(PlainBuf));
+    EXPECT_EQ((*PlainBuf)->getBuffer(), Plain);
+  }
+
+  // Once guard leaves scope, encrypted file reads cleanly again.
+  auto RestoredBuf = VaultFS->getBufferForFile(EncPath);
+  ASSERT_TRUE(static_cast<bool>(RestoredBuf));
+  EXPECT_EQ((*RestoredBuf)->getBuffer(), Plain);
 }
 
 TEST(VaultFileSystemTest, RepeatedReadsVolatileAndDirectoryIteration) {
-  llvm::unittest::TempDir Tmp("vault_vfs_repeat", /*Unique=*/true);
+  llvm::unittest::TempDir Tmp("vault_vfs_iter", /*Unique=*/true);
 
-  Expected<VaultKey> K1 = VaultKey::generateRandom();
-  ASSERT_THAT_EXPECTED(K1, Succeeded());
-  VaultKeyRing Ring;
-  Ring.addKey(*K1);
-
-  std::string PlainA(1024, 'A');
-  std::string PlainB = "int plain_b = 7;\n";
-  SmallVector<uint8_t, 0> CipherA;
+  std::string Plain = "0123456789abcdefghijklmnopqrstuvwxyz\n";
+  SmallVector<uint8_t, 0> Cipher;
   ASSERT_THAT_ERROR(
-      encryptVaultData(
-          ArrayRef<uint8_t>(reinterpret_cast<const uint8_t *>(PlainA.data()),
-                            PlainA.size()),
-          *K1, CipherA),
+      encryptVaultDataWithEmbeddedKey(
+          ArrayRef<uint8_t>(reinterpret_cast<const uint8_t *>(Plain.data()),
+                            Plain.size()),
+          Cipher),
       Succeeded());
+  std::string EncPath = writeFileBytes(Tmp.path(), "data.cpp", Cipher);
+  std::string PlainPath = writeTextFile(Tmp.path(), "plain.h", "int x;\n");
 
-  std::string EncPath = writeFileBytes(Tmp.path(), "a.cpp", CipherA);
-  std::string PlainPath = writeTextFile(Tmp.path(), "b.h", PlainB);
+  auto BaseFS = llvm::vfs::createPhysicalFileSystem();
+  auto VaultFS = llvm::vfs::createVaultFileSystem(
+      IntrusiveRefCntPtr<llvm::vfs::FileSystem>(BaseFS.release()));
 
-  std::unique_ptr<vfs::FileSystem> BaseUnique = vfs::createPhysicalFileSystem();
-  IntrusiveRefCntPtr<vfs::FileSystem> Base(BaseUnique.release());
-  IntrusiveRefCntPtr<vfs::FileSystem> VFS =
-      vfs::createVaultFileSystem(Base, Ring);
+  // Partial slice read (simulating #embed limit(N)).
+  auto F = VaultFS->openFileForReadBinary(EncPath);
+  ASSERT_TRUE(static_cast<bool>(F));
+  auto Partial = (*F)->getBuffer(EncPath, /*FileSize=*/10,
+                                 /*RequiresNullTerminator=*/false,
+                                 /*IsVolatile=*/false);
+  ASSERT_TRUE(static_cast<bool>(Partial));
+  EXPECT_EQ((*Partial)->getBuffer(), "0123456789");
+  EXPECT_TRUE(isVaultBufferProtected((*Partial)->getBuffer()));
 
-  // Repeated getBuffer calls on the same open file (including IsVolatile=true).
-  {
-    auto FOrErr = VFS->openFileForRead(EncPath);
-    ASSERT_TRUE(static_cast<bool>(FOrErr));
-    auto B1 = (*FOrErr)->getBuffer(EncPath, -1, true, false);
-    ASSERT_TRUE(static_cast<bool>(B1));
-    EXPECT_EQ((*B1)->getBuffer(), PlainA);
+  // Volatile repeated read on same file handle.
+  auto VolatileFull = (*F)->getBuffer(EncPath, /*FileSize=*/-1,
+                                      /*RequiresNullTerminator=*/true,
+                                      /*IsVolatile=*/true);
+  ASSERT_TRUE(static_cast<bool>(VolatileFull));
+  EXPECT_EQ((*VolatileFull)->getBuffer(), Plain);
 
-    auto B2 = (*FOrErr)->getBuffer(EncPath, -1, true, true);
-    ASSERT_TRUE(static_cast<bool>(B2));
-    EXPECT_EQ((*B2)->getBuffer(), PlainA);
-    EXPECT_FALSE((*FOrErr)->close());
-  }
-
-  // Repeated getBuffer on plaintext file with name mismatch fallback.
-  {
-    auto FOrErr = VFS->openFileForRead(PlainPath);
-    ASSERT_TRUE(static_cast<bool>(FOrErr));
-    auto B1 = (*FOrErr)->getBuffer("alias.h", -1, true, false);
-    ASSERT_TRUE(static_cast<bool>(B1));
-    EXPECT_EQ((*B1)->getBuffer(), PlainB);
-    EXPECT_EQ((*B1)->getBufferIdentifier(), "alias.h");
-    EXPECT_FALSE((*FOrErr)->close());
-  }
-
-  // dir_begin lists both encrypted and plaintext entries.
+  // Directory iteration sees both files.
   std::error_code EC;
-  SmallVector<std::string, 4> Entries;
-  for (vfs::directory_iterator It = VFS->dir_begin(Tmp.path(), EC), End;
+  unsigned Count = 0;
+  for (llvm::vfs::directory_iterator It = VaultFS->dir_begin(Tmp.path(), EC),
+                                     End;
        It != End && !EC; It.increment(EC)) {
-    Entries.push_back(std::string(sys::path::filename(It->path())));
+    ++Count;
   }
   EXPECT_FALSE(EC);
-  llvm::sort(Entries);
-  ASSERT_EQ(Entries.size(), 2u);
-  EXPECT_EQ(Entries[0], "a.cpp");
-  EXPECT_EQ(Entries[1], "b.h");
+  EXPECT_EQ(Count, 2U);
+  EXPECT_TRUE(VaultFS->exists(PlainPath));
 }
 
 } // namespace

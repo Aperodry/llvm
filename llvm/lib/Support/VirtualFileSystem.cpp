@@ -420,13 +420,27 @@ void RealFileSystem::printImpl(raw_ostream &OS, PrintType Type,
   OS << " CWD\n";
 }
 
+namespace {
+
+std::atomic<VaultFSFactoryFn> SharedVaultFSFactory{nullptr};
+std::atomic<VaultUniqueFSFactoryFn> UniqueVaultFSFactory{nullptr};
+
+} // namespace
+
+void vfs::registerVaultFileSystemFactories(
+    VaultFSFactoryFn SharedFactory, VaultUniqueFSFactoryFn UniqueFactory) {
+  SharedVaultFSFactory.store(SharedFactory, std::memory_order_release);
+  UniqueVaultFSFactory.store(UniqueFactory, std::memory_order_release);
+}
+
 IntrusiveRefCntPtr<FileSystem> vfs::getRealFileSystem() {
   static IntrusiveRefCntPtr<FileSystem> FS =
       []() -> IntrusiveRefCntPtr<FileSystem> {
     IntrusiveRefCntPtr<FileSystem> Base =
         makeIntrusiveRefCnt<RealFileSystem>(true);
-    if (const vault::VaultKeyRing *Keys = getProcessVaultKeyRing())
-      return createVaultFileSystem(std::move(Base), *Keys);
+    if (VaultFSFactoryFn Factory =
+            SharedVaultFSFactory.load(std::memory_order_acquire))
+      return Factory(std::move(Base));
     return Base;
   }();
   sys::sandbox::violationIfEnabled();
@@ -437,9 +451,10 @@ IntrusiveRefCntPtr<FileSystem> vfs::getRealFileSystem() {
 std::unique_ptr<FileSystem> vfs::createPhysicalFileSystem() {
   sys::sandbox::violationIfEnabled();
 
-  if (const vault::VaultKeyRing *Keys = getProcessVaultKeyRing()) {
+  if (VaultUniqueFSFactoryFn Factory =
+          UniqueVaultFSFactory.load(std::memory_order_acquire)) {
     auto Base = makeIntrusiveRefCnt<RealFileSystem>(false);
-    return createVaultFileSystemUnique(std::move(Base), *Keys);
+    return Factory(std::move(Base));
   }
   return std::make_unique<RealFileSystem>(false);
 }

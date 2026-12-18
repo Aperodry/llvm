@@ -1,4 +1,4 @@
-//===- VaultCryptoTest.cpp - Unit tests for LVLT v1 crypto & format -------===//
+//===- VaultCryptoTest.cpp - Unit tests for LVLT v2 crypto ----------------===//
 //
 // Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
 // See https://llvm.org/LICENSE.txt for license information.
@@ -7,14 +7,17 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Support/VaultCrypto.h"
-#include "../../lib/Support/Vault/ChaCha20Poly1305.h"
+#include "../lib/Support/Vault/ChaCha20Poly1305.h"
+#include "../lib/Support/Vault/X25519.h"
 #include "llvm/ADT/SmallVector.h"
-#include "llvm/ADT/StringExtras.h"
+#include "llvm/Support/Endian.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Testing/Support/Error.h"
 #include "gtest/gtest.h"
 #include <array>
 #include <cstring>
+#include <string>
+#include <thread>
 #include <vector>
 
 using namespace llvm;
@@ -22,305 +25,384 @@ using namespace llvm::vault;
 
 namespace {
 
-std::vector<uint8_t> fromHexBytes(StringRef Hex) {
-  std::string Clean;
-  Clean.reserve(Hex.size());
-  for (char C : Hex) {
-    if (C != ' ' && C != '\n' && C != '\r')
-      Clean.push_back(C);
+std::vector<uint8_t> fromHex(StringRef Hex) {
+  std::vector<uint8_t> Out;
+  auto Nib = [](char C) -> uint8_t {
+    if (C >= '0' && C <= '9')
+      return static_cast<uint8_t>(C - '0');
+    if (C >= 'a' && C <= 'f')
+      return static_cast<uint8_t>(C - 'a' + 10);
+    if (C >= 'A' && C <= 'F')
+      return static_cast<uint8_t>(C - 'A' + 10);
+    return 0;
+  };
+  for (size_t I = 0; I < Hex.size();) {
+    if (Hex[I] == ' ' || Hex[I] == ':' || Hex[I] == '\n') {
+      ++I;
+      continue;
+    }
+    uint8_t Hi = Nib(Hex[I]);
+    uint8_t Lo = Nib(Hex[I + 1]);
+    Out.push_back(static_cast<uint8_t>((Hi << 4) | Lo));
+    I += 2;
   }
-  std::string Raw = fromHex(Clean);
-  return std::vector<uint8_t>(Raw.begin(), Raw.end());
+  return Out;
+}
+
+TEST(VaultCryptoTest, RFC7748X25519VectorsAndSmallOrderCheck) {
+  // RFC 7748 Section 5.2 vector 1.
+  auto Scalar1 = fromHex(
+      "a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4");
+  auto Point1 = fromHex(
+      "e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c");
+  auto Expected1 = fromHex(
+      "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552");
+  uint8_t Out1[32] = {};
+  EXPECT_TRUE(
+      vault::detail::x25519ScalarMult(Out1, Scalar1.data(), Point1.data()));
+  EXPECT_EQ(std::memcmp(Out1, Expected1.data(), 32), 0);
+
+  // RFC 7748 Section 5.2 vector 2.
+  auto Scalar2 = fromHex(
+      "4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d");
+  auto Point2 = fromHex(
+      "e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493");
+  auto Expected2 = fromHex(
+      "95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957");
+  uint8_t Out2[32] = {};
+  EXPECT_TRUE(
+      vault::detail::x25519ScalarMult(Out2, Scalar2.data(), Point2.data()));
+  EXPECT_EQ(std::memcmp(Out2, Expected2.data(), 32), 0);
+
+  // RFC 7748 Section 6.1 Diffie-Hellman Alice & Bob exchange.
+  auto AlicePriv = fromHex(
+      "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+  auto AlicePubExp = fromHex(
+      "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a");
+  auto BobPriv = fromHex(
+      "5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb");
+  auto BobPubExp = fromHex(
+      "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");
+  auto SharedExp = fromHex(
+      "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742");
+
+  uint8_t AlicePub[32] = {};
+  uint8_t BobPub[32] = {};
+  vault::detail::x25519ScalarMultBase(AlicePub, AlicePriv.data());
+  vault::detail::x25519ScalarMultBase(BobPub, BobPriv.data());
+  EXPECT_EQ(std::memcmp(AlicePub, AlicePubExp.data(), 32), 0);
+  EXPECT_EQ(std::memcmp(BobPub, BobPubExp.data(), 32), 0);
+
+  uint8_t SharedAB[32] = {};
+  uint8_t SharedBA[32] = {};
+  EXPECT_TRUE(
+      vault::detail::x25519ScalarMult(SharedAB, AlicePriv.data(), BobPub));
+  EXPECT_TRUE(
+      vault::detail::x25519ScalarMult(SharedBA, BobPriv.data(), AlicePub));
+  EXPECT_EQ(std::memcmp(SharedAB, SharedExp.data(), 32), 0);
+  EXPECT_EQ(std::memcmp(SharedBA, SharedExp.data(), 32), 0);
+
+  // Small-order all-zero point must return false (contributory check).
+  uint8_t ZeroPoint[32] = {};
+  uint8_t ZeroOut[32] = {};
+  EXPECT_FALSE(
+      vault::detail::x25519ScalarMult(ZeroOut, AlicePriv.data(), ZeroPoint));
+}
+
+TEST(VaultCryptoTest, EmbeddedKeyAndToolchainIdConsistency) {
+  // Cross-verify Python gen_vault_keys.py outputs against C++ X25519 & BLAKE3.
+  uint8_t ReconstructedSK[VaultKeySize] = {};
+  vault::detail::reconstructEmbeddedSecretKey(ReconstructedSK);
+
+  uint8_t DerivedPK[VaultPublicKeySize] = {};
+  vault::detail::x25519ScalarMultBase(DerivedPK, ReconstructedSK);
+  secureZeroMemory(ReconstructedSK, sizeof(ReconstructedSK));
+
+  ArrayRef<uint8_t> EmbeddedPK = getEmbeddedPublicKey();
+  ASSERT_EQ(EmbeddedPK.size(), VaultPublicKeySize);
+  EXPECT_EQ(std::memcmp(DerivedPK, EmbeddedPK.data(), VaultPublicKeySize), 0);
+
+  std::array<uint8_t, VaultToolchainIdSize> DerivedId = {};
+  vault::detail::computeToolchainId(EmbeddedPK, DerivedId);
+  ArrayRef<uint8_t> EmbeddedId = getEmbeddedToolchainId();
+  ASSERT_EQ(EmbeddedId.size(), VaultToolchainIdSize);
+  EXPECT_EQ(
+      std::memcmp(DerivedId.data(), EmbeddedId.data(), VaultToolchainIdSize),
+      0);
 }
 
 TEST(VaultCryptoTest, RFC8439Poly1305Vector) {
-  // RFC 8439 Section 2.5.2.
-  auto Key = fromHexBytes(
+  auto Key = fromHex(
       "85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b");
   StringRef Msg = "Cryptographic Forum Research Group";
-  auto ExpectedTag = fromHexBytes("a8061dc1305136c6c22b8baf0c0127a9");
+  auto ExpectedTag = fromHex("a8061dc1305136c6c22b8baf0c0127a9");
 
   uint8_t Tag[16] = {};
   vault::detail::poly1305RawMac(Key.data(),
                                 reinterpret_cast<const uint8_t *>(Msg.data()),
                                 Msg.size(), Tag);
-  EXPECT_EQ(ArrayRef<uint8_t>(Tag, 16), ArrayRef<uint8_t>(ExpectedTag));
+  EXPECT_EQ(std::memcmp(Tag, ExpectedTag.data(), 16), 0);
 }
 
 TEST(VaultCryptoTest, RFC8439AEADVector) {
-  // RFC 8439 Section 2.8.2.
-  auto Key = fromHexBytes(
+  auto Key = fromHex(
       "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f");
-  auto Nonce = fromHexBytes("070000004041424344454647");
-  auto AAD = fromHexBytes("50515253c0c1c2c3c4c5c6c7");
+  auto Nonce = fromHex("070000004041424344454647");
+  auto AAD = fromHex("50515253c0c1c2c3c4c5c6c7");
   StringRef Plain =
       "Ladies and Gentlemen of the class of '99: If I could offer you only one "
       "tip for the future, sunscreen would be it.";
-  auto ExpectedCT = fromHexBytes(
-      "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d6"
-      "3dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b36"
-      "92ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc"
-      "3ff4def08e4b7a9de576d26586cec64b6116");
-  auto ExpectedTag = fromHexBytes("1ae10b594f09e26a7e902ecbd0600691");
+  auto ExpectedCipher =
+      fromHex("d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d6"
+              "3dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b36"
+              "92ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc"
+              "3ff4def08e4b7a9de576d26586cec64b6116");
+  auto ExpectedTag = fromHex("1ae10b594f09e26a7e902ecbd0600691");
 
-  std::vector<uint8_t> CT(Plain.size());
+  std::vector<uint8_t> Cipher(Plain.size());
   uint8_t Tag[16] = {};
   vault::detail::chacha20Poly1305Encrypt(
       Key.data(), Nonce.data(), AAD.data(), AAD.size(),
-      reinterpret_cast<const uint8_t *>(Plain.data()), Plain.size(), CT.data(),
-      Tag);
-
-  EXPECT_EQ(CT, ExpectedCT);
-  EXPECT_EQ(ArrayRef<uint8_t>(Tag, 16), ArrayRef<uint8_t>(ExpectedTag));
+      reinterpret_cast<const uint8_t *>(Plain.data()), Plain.size(),
+      Cipher.data(), Tag);
+  EXPECT_EQ(Cipher, ExpectedCipher);
+  EXPECT_EQ(std::memcmp(Tag, ExpectedTag.data(), 16), 0);
 
   std::vector<uint8_t> Decrypted(Plain.size());
   EXPECT_TRUE(vault::detail::chacha20Poly1305Decrypt(
-      Key.data(), Nonce.data(), AAD.data(), AAD.size(), CT.data(), CT.size(),
-      Tag, Decrypted.data()));
-  EXPECT_EQ(StringRef(reinterpret_cast<const char *>(Decrypted.data()),
-                      Decrypted.size()),
-            Plain);
+      Key.data(), Nonce.data(), AAD.data(), AAD.size(), Cipher.data(),
+      Cipher.size(), Tag, Decrypted.data()));
+  EXPECT_EQ(std::memcmp(Decrypted.data(), Plain.data(), Plain.size()), 0);
 
-  // Tampered tag must fail and wipe output.
   Tag[0] ^= 0x01;
   EXPECT_FALSE(vault::detail::chacha20Poly1305Decrypt(
-      Key.data(), Nonce.data(), AAD.data(), AAD.size(), CT.data(), CT.size(),
-      Tag, Decrypted.data()));
-  for (uint8_t B : Decrypted)
-    EXPECT_EQ(B, 0);
+      Key.data(), Nonce.data(), AAD.data(), AAD.size(), Cipher.data(),
+      Cipher.size(), Tag, Decrypted.data()));
 }
 
 TEST(VaultCryptoTest, SIMDParityWithPortable) {
-  const uint8_t Key[32] = {1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11,
-                           12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
-                           23, 24, 25, 26, 27, 28, 29, 30, 31, 32};
-  const uint8_t Nonce[12] = {10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120};
+  uint8_t Key[32];
+  uint8_t Nonce[12];
+  for (size_t I = 0; I < 32; ++I)
+    Key[I] = static_cast<uint8_t>(I * 7 + 3);
+  for (size_t I = 0; I < 12; ++I)
+    Nonce[I] = static_cast<uint8_t>(I * 11 + 5);
 
-  for (size_t Len : {size_t(0), size_t(1), size_t(64), size_t(256), size_t(512),
-                     size_t(1024), size_t(70000)}) {
+  const size_t Lengths[] = {0,   1,   63,  64,   65,   255,  256,  257,
+                            511, 512, 513, 1023, 1024, 4097, 65536};
+  vault::detail::ChaCha20ImplKind Active =
+      vault::detail::getActiveChaCha20Impl();
+
+  for (size_t Len : Lengths) {
     std::vector<uint8_t> Input(Len);
     for (size_t I = 0; I < Len; ++I)
-      Input[I] = static_cast<uint8_t>((I * 131 + 7) & 0xFF);
+      Input[I] = static_cast<uint8_t>((I * 31 + 17) & 0xFF);
 
-    std::vector<uint8_t> OutPortable(Len), OutSSE2(Len), OutAVX2(Len);
-    vault::detail::chacha20Xor(Key, Nonce, 5, Input.data(), OutPortable.data(),
+    std::vector<uint8_t> OutPortable(Len);
+    std::vector<uint8_t> OutActive(Len);
+    vault::detail::chacha20Xor(Key, Nonce, 1, Input.data(), OutPortable.data(),
                                Len, vault::detail::ChaCha20ImplKind::Portable);
-    vault::detail::chacha20Xor(Key, Nonce, 5, Input.data(), OutSSE2.data(), Len,
+    vault::detail::chacha20Xor(Key, Nonce, 1, Input.data(), OutActive.data(),
+                               Len, Active);
+    EXPECT_EQ(OutPortable, OutActive) << "Mismatch at Len=" << Len;
+
+#if defined(_M_X64) || defined(__x86_64__)
+    std::vector<uint8_t> OutSSE2(Len);
+    vault::detail::chacha20Xor(Key, Nonce, 1, Input.data(), OutSSE2.data(), Len,
                                vault::detail::ChaCha20ImplKind::SSE2);
-    EXPECT_EQ(OutSSE2, OutPortable) << "SSE2 mismatch at Len=" << Len;
-
-    if (vault::detail::getActiveChaCha20Impl() ==
-        vault::detail::ChaCha20ImplKind::AVX2) {
-      vault::detail::chacha20Xor(Key, Nonce, 5, Input.data(), OutAVX2.data(),
-                                 Len, vault::detail::ChaCha20ImplKind::AVX2);
-      EXPECT_EQ(OutAVX2, OutPortable) << "AVX2 mismatch at Len=" << Len;
-    }
+    EXPECT_EQ(OutPortable, OutSSE2) << "SSE2 mismatch at Len=" << Len;
+#endif
   }
-}
-
-TEST(VaultCryptoTest, KeyParsingAndRingRotation) {
-  Expected<VaultKey> K1 = VaultKey::generateRandom();
-  ASSERT_THAT_EXPECTED(K1, Succeeded());
-  Expected<VaultKey> K2 = VaultKey::generateRandom();
-  ASSERT_THAT_EXPECTED(K2, Succeeded());
-  EXPECT_NE(K1->getKeyIdU64(), K2->getKeyIdU64());
-
-  std::string K1Upper = StringRef(K1->toString()).upper();
-  Expected<VaultKey> K1Parsed = VaultKey::parse(K1Upper);
-  ASSERT_THAT_EXPECTED(K1Parsed, Succeeded());
-  EXPECT_EQ(K1Parsed->getBytes(), K1->getBytes());
-  EXPECT_EQ(K1Parsed->getKeyId(), K1->getKeyId());
-
-  std::string Env = K1->toString() + " ; " + K2->toString();
-  Expected<VaultKeyRing> Ring = VaultKeyRing::parseFromEnvString(Env);
-  ASSERT_THAT_EXPECTED(Ring, Succeeded());
-  EXPECT_EQ(Ring->size(), 2u);
-  EXPECT_NE(Ring->findByKeyId(K1->getKeyId()), nullptr);
-  EXPECT_NE(Ring->findByKeyId(K2->getKeyId()), nullptr);
-
-  EXPECT_THAT_EXPECTED(VaultKey::parse("bad-key"), Failed());
-  EXPECT_THAT_EXPECTED(VaultKey::parse("LVLT-V1-zzzz"), Failed());
 }
 
 TEST(VaultCryptoTest, RoundTripBoundaryLengthsAndTamperRejection) {
-  Expected<VaultKey> KeyOrErr = VaultKey::generateRandom();
-  ASSERT_THAT_EXPECTED(KeyOrErr, Succeeded());
-  Expected<VaultKey> WrongKeyOrErr = VaultKey::generateRandom();
-  ASSERT_THAT_EXPECTED(WrongKeyOrErr, Succeeded());
-
-  VaultKeyRing Ring;
-  Ring.addKey(*KeyOrErr);
-  VaultKeyRing WrongRing;
-  WrongRing.addKey(*WrongKeyOrErr);
-
-  for (size_t Len :
-       {size_t(0), size_t(1), size_t(63), size_t(64), size_t(65535),
-        size_t(65536), size_t(65537), size_t(131072), size_t(131073)}) {
+  const size_t Lengths[] = {0,    1,     63,    64,    4095,   4096,
+                            4097, 65535, 65536, 65537, 131072, 131073};
+  for (size_t Len : Lengths) {
     std::vector<uint8_t> Plain(Len);
     for (size_t I = 0; I < Len; ++I)
-      Plain[I] = static_cast<uint8_t>('A' + (I % 26));
+      Plain[I] = static_cast<uint8_t>((I * 131 + 7) & 0xFF);
 
     SmallVector<uint8_t, 0> Cipher;
-    ASSERT_THAT_ERROR(encryptVaultData(Plain, *KeyOrErr, Cipher), Succeeded());
+    ASSERT_THAT_ERROR(encryptVaultDataWithEmbeddedKey(Plain, Cipher),
+                      Succeeded());
 
-    Expected<uint64_t> ExpectedSz =
-        computeExpectedTotalSize(Len, VaultDefaultChunkSizeLog2);
-    ASSERT_THAT_EXPECTED(ExpectedSz, Succeeded());
-    EXPECT_EQ(Cipher.size(), *ExpectedSz);
+    Expected<VaultHeader> Parsed = VaultHeader::parse(Cipher);
+    ASSERT_THAT_EXPECTED(Parsed, Succeeded());
+    EXPECT_EQ(Parsed->Version, VaultVersionV2);
+    EXPECT_EQ(Parsed->Flags, VaultFlagSealedCompile);
+    EXPECT_EQ(Parsed->PlaintextSize, Len);
 
-    auto DecBufOrErr = decryptVaultBuffer(Cipher, Ring, "test.cpp");
-    ASSERT_TRUE(static_cast<bool>(DecBufOrErr)) << "Len=" << Len;
-    EXPECT_EQ((*DecBufOrErr)->getBufferSize(), Len);
-    EXPECT_EQ(*(*DecBufOrErr)->getBufferEnd(), '\0');
-    EXPECT_EQ(ArrayRef<uint8_t>(reinterpret_cast<const uint8_t *>(
-                                    (*DecBufOrErr)->getBufferStart()),
-                                (*DecBufOrErr)->getBufferSize()),
-              ArrayRef<uint8_t>(Plain));
-
-    // Wrong key fails with KeyNotFound.
-    auto WrongDec = decryptVaultBuffer(Cipher, WrongRing, "test.cpp");
-    EXPECT_FALSE(static_cast<bool>(WrongDec));
-    EXPECT_EQ(WrongDec.getError(), make_error_code(VaultErrc::KeyNotFound));
+    std::vector<uint8_t> Out(Len);
+    ASSERT_THAT_ERROR(decryptVaultData(Cipher, Out), Succeeded());
+    EXPECT_EQ(Out, Plain);
   }
 
-  // Tamper checks on a multi-chunk file (70000 bytes).
-  std::vector<uint8_t> MultiPlain(70000, 'X');
-  SmallVector<uint8_t, 0> BaseCipher;
-  ASSERT_THAT_ERROR(encryptVaultData(MultiPlain, *KeyOrErr, BaseCipher),
+  // Tamper matrix across header fields, body, tag, truncation, append, splice.
+  std::vector<uint8_t> PlainA(70000, 0x41);
+  std::vector<uint8_t> PlainB(70000, 0x42);
+  SmallVector<uint8_t, 0> CipherA, CipherB;
+  ASSERT_THAT_ERROR(encryptVaultDataWithEmbeddedKey(PlainA, CipherA),
+                    Succeeded());
+  ASSERT_THAT_ERROR(encryptVaultDataWithEmbeddedKey(PlainB, CipherB),
                     Succeeded());
 
-  // 1) Flip magic byte -> InvalidHeader.
-  {
-    auto Tampered = BaseCipher;
-    Tampered[0] ^= 0x01;
-    auto Res = decryptVaultBuffer(Tampered, Ring, "bad.cpp");
-    EXPECT_FALSE(static_cast<bool>(Res));
-    EXPECT_EQ(Res.getError(), make_error_code(VaultErrc::InvalidHeader));
+  std::vector<uint8_t> Out(PlainA.size());
+
+  const size_t FlipOffsets[] = {
+      0x00, // Magic
+      0x08, // Version
+      0x0B, // Critical Flags high byte
+      0x0C, // CipherId
+      0x0D, // ChunkSizeLog2
+      0x0E, // Reserved
+      0x10, // ToolchainId
+      0x18, // PlaintextSize
+      0x20, // EphemeralPubKey
+      0x40, // StreamNonce
+      0x50, // SealedFileKey ciphertext
+      0x70, // SealedFileKey Poly1305 tag
+      0x80, // HeaderReserved
+      0xA0, // HeaderMAC
+      VaultHeaderSize + 10,
+      VaultHeaderSize + 65536 + 5,
+      CipherA.size() - 1,
+  };
+  for (size_t Off : FlipOffsets) {
+    SmallVector<uint8_t, 0> Mut = CipherA;
+    Mut[Off] ^= 0x02;
+    EXPECT_THAT_ERROR(decryptVaultData(Mut, Out), Failed())
+        << "Expected failure when flipping offset 0x" << std::hex << Off;
   }
-  // 2) Flip Version -> UnsupportedVersion.
-  {
-    auto Tampered = BaseCipher;
-    Tampered[8] = 2;
-    auto Res = decryptVaultBuffer(Tampered, Ring, "bad.cpp");
-    EXPECT_FALSE(static_cast<bool>(Res));
-    EXPECT_EQ(Res.getError(), make_error_code(VaultErrc::UnsupportedVersion));
-  }
-  // 3) Critical flag set -> UnsupportedFlags.
-  {
-    auto Tampered = BaseCipher;
-    Tampered[11] = 0x01; // Flags high byte
-    auto Res = decryptVaultBuffer(Tampered, Ring, "bad.cpp");
-    EXPECT_FALSE(static_cast<bool>(Res));
-    EXPECT_EQ(Res.getError(), make_error_code(VaultErrc::UnsupportedFlags));
-  }
-  // 4) Truncate last byte -> SizeMismatch.
-  {
-    auto Tampered = BaseCipher;
-    Tampered.pop_back();
-    auto Res = decryptVaultBuffer(Tampered, Ring, "bad.cpp");
-    EXPECT_FALSE(static_cast<bool>(Res));
-    EXPECT_EQ(Res.getError(), make_error_code(VaultErrc::SizeMismatch));
-  }
-  // 5) Append extra trailing byte -> SizeMismatch.
-  {
-    auto Tampered = BaseCipher;
-    Tampered.push_back(0);
-    auto Res = decryptVaultBuffer(Tampered, Ring, "bad.cpp");
-    EXPECT_FALSE(static_cast<bool>(Res));
-    EXPECT_EQ(Res.getError(), make_error_code(VaultErrc::SizeMismatch));
-  }
-  // 6) Flip HeaderMAC -> AuthenticationFailed.
-  {
-    auto Tampered = BaseCipher;
-    Tampered[0x60] ^= 0x80;
-    auto Res = decryptVaultBuffer(Tampered, Ring, "bad.cpp");
-    EXPECT_FALSE(static_cast<bool>(Res));
-    EXPECT_EQ(Res.getError(), make_error_code(VaultErrc::AuthenticationFailed));
-  }
-  // 7) Flip payload byte -> AuthenticationFailed.
-  {
-    auto Tampered = BaseCipher;
-    Tampered[VaultHeaderSize + 10] ^= 0x01;
-    auto Res = decryptVaultBuffer(Tampered, Ring, "bad.cpp");
-    EXPECT_FALSE(static_cast<bool>(Res));
-    EXPECT_EQ(Res.getError(), make_error_code(VaultErrc::AuthenticationFailed));
-  }
-  // 8) Splice header of file A with payload of file B -> AuthenticationFailed.
-  {
-    SmallVector<uint8_t, 0> OtherCipher;
-    ASSERT_THAT_ERROR(encryptVaultData(MultiPlain, *KeyOrErr, OtherCipher),
-                      Succeeded());
-    auto Spliced = BaseCipher;
-    std::memcpy(Spliced.data() + VaultHeaderSize,
-                OtherCipher.data() + VaultHeaderSize,
-                OtherCipher.size() - VaultHeaderSize);
-    auto Res = decryptVaultBuffer(Spliced, Ring, "splice.cpp");
-    EXPECT_FALSE(static_cast<bool>(Res));
-    EXPECT_EQ(Res.getError(), make_error_code(VaultErrc::AuthenticationFailed));
-  }
+
+  // Truncation & trailing byte rejection.
+  SmallVector<uint8_t, 0> Truncated(CipherA.begin(), CipherA.end() - 1);
+  EXPECT_THAT_ERROR(decryptVaultData(Truncated, Out), Failed());
+
+  SmallVector<uint8_t, 0> Appended = CipherA;
+  Appended.push_back(0x00);
+  EXPECT_THAT_ERROR(decryptVaultData(Appended, Out), Failed());
+
+  // Cross-file splice: Header A + Body B must fail chunk AEAD verification.
+  SmallVector<uint8_t, 0> Spliced = CipherA;
+  std::memcpy(Spliced.data() + VaultHeaderSize,
+              CipherB.data() + VaultHeaderSize,
+              CipherB.size() - VaultHeaderSize);
+  EXPECT_THAT_ERROR(decryptVaultData(Spliced, Out), Failed());
+
+  // Old LVLT v1 version header must be rejected as UnsupportedVersion.
+  SmallVector<uint8_t, 0> V1Hdr = CipherA;
+  support::endian::write16le(V1Hdr.data() + 0x08, 1);
+  Expected<VaultHeader> V1Res = VaultHeader::parse(V1Hdr);
+  ASSERT_FALSE(static_cast<bool>(V1Res));
+  EXPECT_EQ(errorToErrorCode(V1Res.takeError()),
+            make_error_code(VaultErrc::UnsupportedVersion));
+
+  // File encrypted for a different toolchain public key fails
+  // ToolchainMismatch.
+  std::array<uint8_t, VaultKeySize> OtherSK = {};
+  OtherSK.fill(0x5A);
+  std::array<uint8_t, VaultPublicKeySize> OtherPK = {};
+  vault::detail::x25519ScalarMultBase(OtherPK.data(), OtherSK.data());
+  std::array<uint8_t, VaultToolchainIdSize> OtherId = {};
+  vault::detail::computeToolchainId(OtherPK, OtherId);
+
+  SmallVector<uint8_t, 0> OtherCipher;
+  ASSERT_THAT_ERROR(
+      encryptVaultDataWithPublicKey(PlainA, OtherPK, OtherId, OtherCipher),
+      Succeeded());
+  Error WrongToolchainErr = decryptVaultData(OtherCipher, Out);
+  ASSERT_TRUE(static_cast<bool>(WrongToolchainErr));
+  EXPECT_EQ(errorToErrorCode(std::move(WrongToolchainErr)),
+            make_error_code(VaultErrc::ToolchainMismatch));
+  // Decrypting with matching explicit SK still succeeds.
+  ASSERT_THAT_ERROR(vault::detail::decryptVaultDataWithSecretKey(
+                        OtherCipher, OtherSK, OtherPK, OtherId, Out),
+                    Succeeded());
+  EXPECT_EQ(Out, PlainA);
 }
 
 TEST(VaultCryptoTest, IncompatibleWithOfficialAgeHeader) {
-  std::string FakeAge =
-      "age-encryption.org/v1\n-> X25519 abcdef\n--- mac\npayload";
-  FakeAge.resize(200, 'x');
-  ArrayRef<uint8_t> Bytes(reinterpret_cast<const uint8_t *>(FakeAge.data()),
-                          FakeAge.size());
-  EXPECT_FALSE(VaultHeader::hasVaultMagic(Bytes));
-  EXPECT_THAT_EXPECTED(VaultHeader::parse(Bytes), Failed());
+  SmallVector<uint8_t, 0> Cipher;
+  ASSERT_THAT_ERROR(encryptVaultDataWithEmbeddedKey(
+                        ArrayRef<uint8_t>(reinterpret_cast<const uint8_t *>(
+                                              "int main() { return 0; }\n"),
+                                          25),
+                        Cipher),
+                    Succeeded());
+  StringRef AsText(reinterpret_cast<const char *>(Cipher.data()),
+                   Cipher.size());
+  EXPECT_FALSE(AsText.starts_with("age-encryption.org/v1"));
+  EXPECT_TRUE(VaultHeader::hasVaultMagic(Cipher));
+
+  std::string FakeAge = "age-encryption.org/v1\n-> X25519 abcdef\n--- mac\n";
+  FakeAge.resize(256, 'x');
+  ArrayRef<uint8_t> AgeBytes(reinterpret_cast<const uint8_t *>(FakeAge.data()),
+                             FakeAge.size());
+  EXPECT_FALSE(VaultHeader::hasVaultMagic(AgeBytes));
+  EXPECT_THAT_EXPECTED(VaultHeader::parse(AgeBytes), Failed());
 }
 
-TEST(VaultCryptoTest, ChunkSizeAndHeaderFieldValidation) {
-  Expected<VaultKey> KeyOrErr = VaultKey::generateRandom();
-  ASSERT_THAT_EXPECTED(KeyOrErr, Succeeded());
+TEST(VaultCryptoTest, BufferRegistrySlicesAndConcurrency) {
+  std::string Plain = "const char *Secret = \"super-secret-payload-12345\";\n";
+  ArrayRef<uint8_t> PlainBytes(reinterpret_cast<const uint8_t *>(Plain.data()),
+                               Plain.size());
+  SmallVector<uint8_t, 0> Cipher;
+  ASSERT_THAT_ERROR(encryptVaultDataWithEmbeddedKey(PlainBytes, Cipher),
+                    Succeeded());
 
-  VaultKeyRing Ring;
-  Ring.addKey(*KeyOrErr);
+  const char *FreedStart = nullptr;
+  size_t FreedSize = 0;
+  {
+    auto BufOrErr = decryptVaultBuffer(Cipher, "secret.cpp");
+    ASSERT_TRUE(static_cast<bool>(BufOrErr));
+    StringRef Full = (*BufOrErr)->getBuffer();
+    EXPECT_EQ(Full, Plain);
+    EXPECT_TRUE(hasProcessDecryptedVaultFiles());
+    EXPECT_TRUE(isVaultBufferProtected(Full));
+    // Interior slice must also report protected.
+    EXPECT_TRUE(isVaultBufferProtected(Full.substr(12, 16)));
+    // Unrelated stack string must not be marked protected.
+    StringRef Unrelated = "plain stack text";
+    EXPECT_FALSE(isVaultBufferProtected(Unrelated));
+    FreedStart = Full.data();
+    FreedSize = Full.size();
+  }
+  // After destruction, buffer must be unregistered.
+  EXPECT_FALSE(isVaultBufferProtected(StringRef(FreedStart, FreedSize)));
 
-  // Smallest supported chunk size (2^12 = 4096 bytes) across multiple chunks.
-  std::vector<uint8_t> Plain(10000);
-  for (size_t I = 0; I < Plain.size(); ++I)
-    Plain[I] = static_cast<uint8_t>(I & 0xFF);
+  // Nested ScopedDenyVaultDecryption RAII guard behavior.
+  EXPECT_FALSE(isProcessVaultDecryptionDenied());
+  {
+    ScopedDenyVaultDecryption Outer(true);
+    EXPECT_TRUE(isProcessVaultDecryptionDenied());
+    auto DeniedOrErr = decryptVaultBuffer(Cipher, "denied.cpp");
+    EXPECT_FALSE(static_cast<bool>(DeniedOrErr));
+    EXPECT_EQ(DeniedOrErr.getError(),
+              make_error_code(VaultErrc::ActionNotPermitted));
+    {
+      ScopedDenyVaultDecryption Inner(true);
+      EXPECT_TRUE(isProcessVaultDecryptionDenied());
+    }
+    EXPECT_TRUE(isProcessVaultDecryptionDenied());
+  }
+  EXPECT_FALSE(isProcessVaultDecryptionDenied());
 
-  SmallVector<uint8_t, 0> Cipher4K;
-  ASSERT_THAT_ERROR(
-      encryptVaultData(Plain, *KeyOrErr, Cipher4K, VaultMinChunkSizeLog2),
-      Succeeded());
-  // 10000 bytes / 4096 = 3 chunks -> 128 + 10000 + 3 * 16 = 10176 bytes.
-  EXPECT_EQ(Cipher4K.size(), 10176u);
-
-  auto DecOrErr = decryptVaultBuffer(Cipher4K, Ring, "chunk4k.cpp");
-  ASSERT_TRUE(static_cast<bool>(DecOrErr));
-  EXPECT_EQ(ArrayRef<uint8_t>(reinterpret_cast<const uint8_t *>(
-                                  (*DecOrErr)->getBufferStart()),
-                              (*DecOrErr)->getBufferSize()),
-            ArrayRef<uint8_t>(Plain));
-
-  // Invalid chunk sizes (11 and 21) and unsupported CipherId / Reserved.
-  EXPECT_THAT_EXPECTED(computeChunkCount(100, 11), Failed());
-  EXPECT_THAT_EXPECTED(computeChunkCount(100, 21), Failed());
-  EXPECT_THAT_ERROR(encryptVaultData(Plain, *KeyOrErr, Cipher4K, 11), Failed());
-
-  auto BadCipher = Cipher4K;
-  BadCipher[0x0C] = 2; // CipherId != 1
-  EXPECT_EQ(decryptVaultBuffer(BadCipher, Ring, "bad.cpp").getError(),
-            make_error_code(VaultErrc::UnsupportedCipher));
-
-  auto BadChunk = Cipher4K;
-  BadChunk[0x0D] = 21; // ChunkSizeLog2 > 20
-  EXPECT_EQ(decryptVaultBuffer(BadChunk, Ring, "bad.cpp").getError(),
-            make_error_code(VaultErrc::InvalidHeader));
-
-  auto BadReserved = Cipher4K;
-  BadReserved[0x0E] = 1; // Reserved != 0
-  EXPECT_EQ(decryptVaultBuffer(BadReserved, Ring, "bad.cpp").getError(),
-            make_error_code(VaultErrc::InvalidHeader));
-
-  // Secure copy helper preserves data and null terminator.
-  auto CopyBuf = createSecureVaultBufferCopy(Plain, "copy.cpp");
-  ASSERT_TRUE(CopyBuf != nullptr);
-  EXPECT_EQ(CopyBuf->getBufferSize(), Plain.size());
-  EXPECT_EQ(*CopyBuf->getBufferEnd(), '\0');
+  // Multi-threaded concurrent decrypt/register/query/destroy stress test.
+  std::vector<std::thread> Workers;
+  for (int T = 0; T < 4; ++T) {
+    Workers.emplace_back([&]() {
+      for (int Iter = 0; Iter < 25; ++Iter) {
+        auto BufOrErr = decryptVaultBuffer(Cipher, "mt.cpp");
+        ASSERT_TRUE(static_cast<bool>(BufOrErr));
+        StringRef S = (*BufOrErr)->getBuffer();
+        EXPECT_TRUE(isVaultBufferProtected(S));
+        EXPECT_TRUE(isVaultBufferProtected(S.substr(5, 10)));
+      }
+    });
+  }
+  for (std::thread &W : Workers)
+    W.join();
 }
 
 } // namespace

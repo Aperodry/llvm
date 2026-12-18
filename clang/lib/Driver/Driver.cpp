@@ -106,6 +106,7 @@
 #include "llvm/Support/Regex.h"
 #include "llvm/Support/StringSaver.h"
 #include "llvm/Support/TarWriter.h"
+#include "llvm/Support/VaultCrypto.h"
 #include "llvm/Support/VirtualFileSystem.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/TargetParser/Host.h"
@@ -1980,6 +1981,8 @@ void Driver::generateCompilationDiagnostics(
     Compilation &C, const Command &FailingCommand,
     StringRef AdditionalInformation, CompilationDiagnosticReport *Report) {
   if (C.getArgs().hasArg(options::OPT_fno_crash_diagnostics))
+    return;
+  if (llvm::vault::hasProcessDecryptedVaultFiles())
     return;
 
   bool HasCrashTar = C.getArgs().hasArg(options::OPT_fcrash_diagnostics_tar);

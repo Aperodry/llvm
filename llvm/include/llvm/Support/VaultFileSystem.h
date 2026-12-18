@@ -7,9 +7,8 @@
 //===----------------------------------------------------------------------===//
 ///
 /// \file
-/// Defines llvm::vfs::VaultFileSystem, a ProxyFileSystem that transparently
-/// decrypts LVLT v1 encrypted source files in memory while passing plaintext
-/// files through with minimal overhead.
+/// Defines the lightweight VFS callback registration hook in LLVMSupport and
+/// the transparent LVLT v2 VaultFileSystem wrapper in LLVMVaultDecrypt.
 ///
 //===----------------------------------------------------------------------===//
 
@@ -18,21 +17,36 @@
 
 #include "llvm/ADT/IntrusiveRefCntPtr.h"
 #include "llvm/Support/Compiler.h"
-#include "llvm/Support/VaultCrypto.h"
 #include "llvm/Support/VirtualFileSystem.h"
 #include <memory>
 
 namespace llvm::vfs {
 
-/// A ProxyFileSystem wrapper that detects LVLT v1 files by their 8-byte magic
-/// header and transparently decrypts them in memory using a VaultKeyRing.
-class LLVM_ABI VaultFileSystem final
+/// Factory callback type installed by trusted compiler drivers (clang) to wrap
+/// physical file systems with transparent LVLT v2 decryption.
+using VaultFSFactoryFn =
+    IntrusiveRefCntPtr<FileSystem> (*)(IntrusiveRefCntPtr<FileSystem>);
+using VaultUniqueFSFactoryFn =
+    std::unique_ptr<FileSystem> (*)(IntrusiveRefCntPtr<FileSystem>);
+
+/// Register process-wide VaultFileSystem factory hooks inside LLVMSupport.
+/// Must be called before the first vfs::getRealFileSystem() call.
+LLVM_ABI void
+registerVaultFileSystemFactories(VaultFSFactoryFn SharedFactory,
+                                 VaultUniqueFSFactoryFn UniqueFactory);
+
+//===----------------------------------------------------------------------===//
+// Defined ONLY in private static library LLVMVaultDecrypt.
+//===----------------------------------------------------------------------===//
+
+/// A ProxyFileSystem wrapper that detects LVLT v2 files by their 8-byte magic
+/// header and transparently decrypts them in memory using the embedded key.
+class VaultFileSystem final
     : public RTTIExtends<VaultFileSystem, ProxyFileSystem> {
 public:
   static const char ID;
 
-  VaultFileSystem(IntrusiveRefCntPtr<FileSystem> BaseFS,
-                  vault::VaultKeyRing Keys);
+  explicit VaultFileSystem(IntrusiveRefCntPtr<FileSystem> BaseFS);
 
   llvm::ErrorOr<Status> status(const Twine &Path) override;
   bool exists(const Twine &Path) override;
@@ -48,23 +62,19 @@ protected:
 private:
   llvm::ErrorOr<std::unique_ptr<File>> openFileForReadImpl(const Twine &Path,
                                                            bool IsBinary);
-
-  vault::VaultKeyRing Keys;
 };
 
-/// Wrap \p BaseFS with a VaultFileSystem using \p Keys.
-LLVM_ABI IntrusiveRefCntPtr<FileSystem>
-createVaultFileSystem(IntrusiveRefCntPtr<FileSystem> BaseFS,
-                      vault::VaultKeyRing Keys);
+/// Wrap \p BaseFS with a VaultFileSystem using the embedded toolchain key.
+IntrusiveRefCntPtr<FileSystem>
+createVaultFileSystem(IntrusiveRefCntPtr<FileSystem> BaseFS);
 
 /// Unique-ptr factory overload for createPhysicalFileSystem().
-LLVM_ABI std::unique_ptr<FileSystem>
-createVaultFileSystemUnique(IntrusiveRefCntPtr<FileSystem> BaseFS,
-                            vault::VaultKeyRing Keys);
+std::unique_ptr<FileSystem>
+createVaultFileSystemUnique(IntrusiveRefCntPtr<FileSystem> BaseFS);
 
-/// Return the process-wide VaultKeyRing parsed lazily from LLVM_VAULT_KEY,
-/// or nullptr if LLVM_VAULT_KEY is unset or empty.
-LLVM_ABI const vault::VaultKeyRing *getProcessVaultKeyRing();
+/// Register VaultFileSystem as the process-wide real filesystem wrapper.
+/// Linked and invoked ONLY by trusted compiler drivers (clang) and unit tests.
+void registerProcessVaultFileSystem();
 
 } // namespace llvm::vfs
 

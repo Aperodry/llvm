@@ -17,6 +17,7 @@
 #include "llvm/Support/ConvertUTF.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/Locale.h"
+#include "llvm/Support/VaultCrypto.h"
 #include <algorithm>
 #include <optional>
 
@@ -1384,6 +1385,8 @@ void TextDiagnostic::emitSnippetAndCaret(
   bool Invalid = false;
   StringRef BufData = Loc.getBufferData(&Invalid);
   if (Invalid)
+    return;
+  if (llvm::vault::isVaultBufferProtected(BufData))
     return;
   const char *BufStart = BufData.data();
   const char *BufEnd = BufStart + BufData.size();

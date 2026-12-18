@@ -48,6 +48,7 @@
 #include "llvm/Support/StringSaver.h"
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/Support/Timer.h"
+#include "llvm/Support/VaultFileSystem.h"
 #include "llvm/Support/VirtualFileSystem.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/TargetParser/Host.h"
@@ -260,6 +261,7 @@ int clang_main(int Argc, char **Argv, const llvm::ToolContext &ToolContext) {
   bool ClangCLMode =
       IsClangCL(getDriverMode(ProgName, llvm::ArrayRef(Args).slice(1)));
 
+  llvm::vfs::registerProcessVaultFileSystem();
   auto VFS = llvm::vfs::getRealFileSystem();
 
   if (llvm::Error Err = expandResponseFiles(Args, ClangCLMode, A, VFS.get())) {

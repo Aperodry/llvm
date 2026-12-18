@@ -8,10 +8,9 @@
 
 #include "llvm/Support/VaultFileSystem.h"
 #include "llvm/ADT/SmallString.h"
-#include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/VaultCrypto.h"
 #include "llvm/Support/raw_ostream.h"
-#include <cstdlib>
 #include <optional>
 
 namespace llvm::vfs {
@@ -30,27 +29,29 @@ ArrayRef<uint8_t> asBytes(const MemoryBuffer &Buf) {
       Buf.getBufferSize());
 }
 
-/// Inspect \p PeekBytes against \p RawStatus and \p Keys. Returns an error
-/// code only when \p PeekBytes carries LVLT magic yet fails validation.
-std::error_code
-probeVaultStatus(ArrayRef<uint8_t> PeekBytes, const Status &RawStatus,
-                 const vault::VaultKeyRing &Keys, bool &OutIsEncrypted,
-                 vault::VaultHeader &OutHeader, Status &OutAdjustedStatus) {
+/// Inspect \p PeekBytes against \p RawStatus. Returns an error code only when
+/// \p PeekBytes carries LVLT magic yet fails policy or validation.
+std::error_code probeVaultStatus(ArrayRef<uint8_t> PeekBytes,
+                                 const Status &RawStatus, bool &OutIsEncrypted,
+                                 vault::VaultHeader &OutHeader,
+                                 Status &OutAdjustedStatus) {
   if (!vault::VaultHeader::hasVaultMagic(PeekBytes)) {
     OutIsEncrypted = false;
     OutAdjustedStatus = RawStatus;
     return std::error_code();
   }
 
+  if (vault::isProcessVaultDecryptionDenied())
+    return make_error_code(vault::VaultErrc::ActionNotPermitted);
+
   Expected<vault::VaultHeader> HeaderOrErr =
       vault::VaultHeader::parse(PeekBytes);
   if (!HeaderOrErr)
     return errorToErrorCode(HeaderOrErr.takeError());
 
-  Expected<const vault::VaultKey *> KeyOrErr =
-      vault::verifyHeaderAndFindKey(*HeaderOrErr, RawStatus.getSize(), Keys);
-  if (!KeyOrErr)
-    return errorToErrorCode(KeyOrErr.takeError());
+  if (Error Err =
+          vault::verifyHeaderWithEmbeddedKey(*HeaderOrErr, RawStatus.getSize()))
+    return errorToErrorCode(std::move(Err));
 
   OutIsEncrypted = true;
   OutHeader = *HeaderOrErr;
@@ -61,18 +62,21 @@ probeVaultStatus(ArrayRef<uint8_t> PeekBytes, const Status &RawStatus,
 
 class VaultFile final : public File {
 public:
-  VaultFile(std::unique_ptr<File> Underlying, Status RawStatus,
-            const vault::VaultKeyRing &Keys, bool IsBinary)
+  VaultFile(std::unique_ptr<File> Underlying, Status RawStatus, bool IsBinary)
       : Underlying(std::move(Underlying)), RawStatus(std::move(RawStatus)),
-        Keys(Keys), IsBinary(IsBinary) {}
+        IsBinary(IsBinary) {}
 
   llvm::ErrorOr<Status> status() override {
     if (std::error_code EC = ensureProbed())
       return EC;
+    if (IsEncrypted && vault::isProcessVaultDecryptionDenied())
+      return make_error_code(vault::VaultErrc::ActionNotPermitted);
     return IsEncrypted ? AdjustedStatus : RawStatus;
   }
 
   llvm::ErrorOr<std::string> getName() override {
+    if (OverriddenPath)
+      return *OverriddenPath;
     return Underlying->getName();
   }
 
@@ -97,6 +101,9 @@ public:
                                    IsVolatile);
     }
 
+    if (vault::isProcessVaultDecryptionDenied())
+      return make_error_code(vault::VaultErrc::ActionNotPermitted);
+
     std::unique_ptr<MemoryBuffer> CipherBuf;
     if (CachedRawBuf && !IsVolatile) {
       CipherBuf = std::move(CachedRawBuf);
@@ -110,21 +117,20 @@ public:
       CipherBuf = std::move(*BufOrErr);
     }
 
-    auto PlainBufOrErr = vault::decryptVaultBuffer(asBytes(*CipherBuf), Keys,
-                                                   NameStr, &ParsedHeader);
+    auto PlainBufOrErr =
+        vault::decryptVaultBuffer(asBytes(*CipherBuf), NameStr, &ParsedHeader);
     CipherBuf.reset();
     if (!PlainBufOrErr)
       return PlainBufOrErr.getError();
 
     if (FileSize != -1 &&
         static_cast<uint64_t>(FileSize) < ParsedHeader.PlaintextSize) {
-      // Honor explicit size limits (e.g. #embed limit(N)) with secure wipe.
       ArrayRef<uint8_t> Slice =
           asBytes(**PlainBufOrErr).take_front(static_cast<size_t>(FileSize));
       return vault::createSecureVaultBufferCopy(Slice, NameStr);
     }
 
-    return std::move(*PlainBufOrErr);
+    return PlainBufOrErr;
   }
 
   std::error_code close() override {
@@ -132,22 +138,25 @@ public:
     return Underlying->close();
   }
 
-protected:
   void setPath(const Twine &Path) override {
-    CachedRawBuf.reset();
-    RawStatus = Status::copyWithNewName(RawStatus, Path);
+    OverriddenPath = Path.str();
+    RawStatus = Status::copyWithNewName(RawStatus, *OverriddenPath);
     if (Probed && IsEncrypted)
-      AdjustedStatus = Status::copyWithNewName(AdjustedStatus, Path);
+      AdjustedStatus = Status::copyWithNewName(AdjustedStatus, *OverriddenPath);
+  }
+
+  llvm::ErrorOr<std::string> getNameForDebug() const {
+    return Underlying->getName();
   }
 
 private:
   std::error_code ensureProbed() {
     if (Probed)
       return ProbeError;
-
     Probed = true;
+
     const uint64_t RawSize = RawStatus.getSize();
-    if (RawSize < vault::VaultMinFileSize) {
+    if (!RawStatus.isRegularFile() || RawSize < vault::VaultMinFileSize) {
       IsEncrypted = false;
       return std::error_code();
     }
@@ -166,8 +175,8 @@ private:
     }
 
     std::unique_ptr<MemoryBuffer> PeekBuf = std::move(*BufOrErr);
-    ProbeError = probeVaultStatus(asBytes(*PeekBuf), RawStatus, Keys,
-                                  IsEncrypted, ParsedHeader, AdjustedStatus);
+    ProbeError = probeVaultStatus(asBytes(*PeekBuf), RawStatus, IsEncrypted,
+                                  ParsedHeader, AdjustedStatus);
     if (!ProbeError && ReadFullNow)
       CachedRawBuf = std::move(PeekBuf);
     return ProbeError;
@@ -176,21 +185,19 @@ private:
   std::unique_ptr<File> Underlying;
   Status RawStatus;
   Status AdjustedStatus;
-  const vault::VaultKeyRing &Keys;
   bool IsBinary = false;
   bool Probed = false;
   bool IsEncrypted = false;
   std::error_code ProbeError;
   vault::VaultHeader ParsedHeader;
   std::unique_ptr<MemoryBuffer> CachedRawBuf;
+  std::optional<std::string> OverriddenPath;
 };
 
 } // namespace
 
-VaultFileSystem::VaultFileSystem(IntrusiveRefCntPtr<FileSystem> BaseFS,
-                                 vault::VaultKeyRing Keys)
-    : RTTIExtends<VaultFileSystem, ProxyFileSystem>(std::move(BaseFS)),
-      Keys(std::move(Keys)) {}
+VaultFileSystem::VaultFileSystem(IntrusiveRefCntPtr<FileSystem> BaseFS)
+    : RTTIExtends<VaultFileSystem, ProxyFileSystem>(std::move(BaseFS)) {}
 
 llvm::ErrorOr<Status> VaultFileSystem::status(const Twine &Path) {
   llvm::ErrorOr<Status> RawStatusOrErr = getUnderlyingFS().status(Path);
@@ -205,7 +212,7 @@ llvm::ErrorOr<Status> VaultFileSystem::status(const Twine &Path) {
   if (!FileOrErr)
     return RawStatusOrErr;
 
-  // Read only the fixed 128-byte header slice so stat() on large binaries
+  // Read only the fixed 192-byte header slice so stat() on large binaries
   // never maps or loads the whole file.
   auto HeaderBufOrErr =
       (*FileOrErr)
@@ -219,7 +226,7 @@ llvm::ErrorOr<Status> VaultFileSystem::status(const Twine &Path) {
   vault::VaultHeader Header;
   Status AdjustedStatus;
   if (std::error_code EC =
-          probeVaultStatus(asBytes(**HeaderBufOrErr), *RawStatusOrErr, Keys,
+          probeVaultStatus(asBytes(**HeaderBufOrErr), *RawStatusOrErr,
                            IsEncrypted, Header, AdjustedStatus))
     return EC;
 
@@ -253,51 +260,29 @@ VaultFileSystem::openFileForReadImpl(const Twine &Path, bool IsBinary) {
     return FileOrErr;
 
   return std::unique_ptr<File>(new VaultFile(
-      std::move(*FileOrErr), std::move(*RawStatusOrErr), Keys, IsBinary));
+      std::move(*FileOrErr), std::move(*RawStatusOrErr), IsBinary));
 }
 
 void VaultFileSystem::printImpl(raw_ostream &OS, PrintType Type,
                                 unsigned IndentLevel) const {
   printIndent(OS, IndentLevel);
-  OS << "VaultFileSystem (" << Keys.size() << " keys)\n";
+  OS << "VaultFileSystem (LVLT v2 embedded key)\n";
   getUnderlyingFS().print(OS, Type, IndentLevel + 1);
 }
 
 IntrusiveRefCntPtr<FileSystem>
-createVaultFileSystem(IntrusiveRefCntPtr<FileSystem> BaseFS,
-                      vault::VaultKeyRing Keys) {
-  return makeIntrusiveRefCnt<VaultFileSystem>(std::move(BaseFS),
-                                              std::move(Keys));
+createVaultFileSystem(IntrusiveRefCntPtr<FileSystem> BaseFS) {
+  return makeIntrusiveRefCnt<VaultFileSystem>(std::move(BaseFS));
 }
 
 std::unique_ptr<FileSystem>
-createVaultFileSystemUnique(IntrusiveRefCntPtr<FileSystem> BaseFS,
-                            vault::VaultKeyRing Keys) {
-  return std::make_unique<VaultFileSystem>(std::move(BaseFS), std::move(Keys));
+createVaultFileSystemUnique(IntrusiveRefCntPtr<FileSystem> BaseFS) {
+  return std::make_unique<VaultFileSystem>(std::move(BaseFS));
 }
 
-const vault::VaultKeyRing *getProcessVaultKeyRing() {
-  struct KeyRingCache {
-    std::optional<vault::VaultKeyRing> Ring;
-    KeyRingCache() {
-      const char *Env = std::getenv(vault::VaultEnvVarName);
-      if (!Env)
-        return;
-      StringRef Value = StringRef(Env).trim();
-      if (Value.empty())
-        return;
-      Expected<vault::VaultKeyRing> Parsed =
-          vault::VaultKeyRing::parseFromEnvString(Value);
-      if (!Parsed) {
-        std::string Msg = toString(Parsed.takeError());
-        report_fatal_error(Twine("LLVM_VAULT_KEY error: ") + Msg);
-      }
-      if (!Parsed->empty())
-        Ring = std::move(*Parsed);
-    }
-  };
-  static KeyRingCache Cache;
-  return Cache.Ring ? &*Cache.Ring : nullptr;
+void registerProcessVaultFileSystem() {
+  registerVaultFileSystemFactories(&createVaultFileSystem,
+                                   &createVaultFileSystemUnique);
 }
 
 } // namespace llvm::vfs
