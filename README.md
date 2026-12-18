@@ -2,26 +2,29 @@
 
 <p align="center">
   <a href="./README_en.md">English</a> ·
-  <a href="./docs/LLVM_VAULT_DESIGN.md">设计规格文档 (LVLT v1)</a>
+  <a href="./docs/LLVM_VAULT_DESIGN.md">设计规格文档 (LVLT v2)</a> ·
+  <a href="./docs/LLVM_VAULT_ARCHITECTURE.md">架构与模块文档</a>
 </p>
 
-<h3 align="center">基于 Arkari (LLVM 23.1.1) 的源码透明加解密与代码混淆编译器</h3>
+<h3 align="center">基于 Arkari (LLVM 23.1.1) 的嵌入式密钥源码透明加解密（LVLT v2）与代码混淆编译器</h3>
 
 ## 介绍
 
-**LLVM Vault** 是在 [Arkari](https://github.com/KomiMoe/Arkari)（LLVM 23.1.1）基础上扩展的编译器工具链：保留全部 LLVM IR 混淆能力，同时在 `llvm::vfs` 虚拟文件系统层内建 **`LVLT v1` 源码透明解密引擎** 与配套 CLI 工具 `llvm-vault`，实现**云端编译源码明文不落盘**。
+**LLVM Vault** 是在 [Arkari](https://github.com/KomiMoe/Arkari)（LLVM 23.1.1）基础上扩展的编译器工具链：保留全部 LLVM IR 混淆能力，同时在 `llvm::vfs` 虚拟文件系统层内建 **`LVLT v2` 嵌入式非对称密钥源码透明解密引擎** 与零密钥加密工具 `llvm-vault`，实现**上层零配置、云端编译源码明文不落盘**。
 
-### 核心新增：`llvm-vault` 源码透明加解密（`LVLT v1`）
+### 核心新增：`llvm-vault` 源码透明加解密（`LVLT v2` 方案 A）
 
-详细协议与架构说明请参阅 [docs/LLVM_VAULT_DESIGN.md](./docs/LLVM_VAULT_DESIGN.md)。
+详细密码学协议、边界约束与模块架构请参阅 [docs/LLVM_VAULT_DESIGN.md](./docs/LLVM_VAULT_DESIGN.md) 与 [docs/LLVM_VAULT_ARCHITECTURE.md](./docs/LLVM_VAULT_ARCHITECTURE.md)。
 
-- **源码明文不落盘**：本机使用 `llvm-vault encrypt` 将源码目录加密为保留原扩展名（`.cpp` / `.h` 等）的密文工程包；云端编译器在 `llvm::vfs::VaultFileSystem`（挂载于 `getRealFileSystem()` / `createPhysicalFileSystem()`）中实时解密至受保护内存缓冲区，析构时自动安全擦除明文（Windows 下调用 `SecureZeroMemory`，Unix 下使用防死存储消除清零）。
-- **独立 `LVLT v1` 二进制协议**：参考 [FiloSottile/age](https://github.com/FiloSottile/age) 的 **64 KiB STREAM 分块 + RFC 8439 ChaCha20-Poly1305 AEAD + 末块防截断标记** 密码学结构，采用 128 字节固定二进制头（PNG 风格非 ASCII 魔数 `\x89LVLT\r\n\x1a` + 精确 `PlaintextSize` + 8B `KeyId` + 32B `FileSalt` + 16B `StreamNonce` + 32B `HeaderMAC`），使用 LLVM 内置 SIMD **BLAKE3-Keyed** 做密钥派生与头部认证，并将 `HeaderMAC` 绑定进 `StreamKey` 派生，与官方 `age` 协议完全隔离。
-- **高性能与零开销直通**：
-  - 未设置 `LLVM_VAULT_KEY` 时直接返回底层 `RealFileSystem`，编译期零开销；
-  - 设置密钥后，对 `< 144` 字节文件及非 `LVLT` 魔数的明文头文件（Windows SDK / STL）单次读盘零拷贝直通；
-  - 运行时 CPUID 自动分派 `ChaCha20-Poly1305` 加速内核（x86_64 支持 AVX2 8-block / SSE2 4-block，AArch64 支持 NEON，其余平台 Portable C++17 回退）。
-- **完整兼容 `-mllvm` 混淆与 VS 2022 (`ClangCL`)**：同时支持 `x64` 与 `x86 (Win32)` 双架构工具链，可在密文源码上直接叠加全部 Arkari `-mllvm -irobf-*` 混淆参数参与编译，并支持通过 `,` 或 `;` 分隔多密钥实现 `KeyId` 匹配轮换。
+- **上层零密钥配置，源码明文不落盘**：彻底移除外部 `LLVM_VAULT_KEY` 环境变量；本机直接使用 `llvm-vault encrypt` 将源码目录加密为保留原扩展名（`.cpp` / `.h` 等）的密文工程包，云端 `clang` / `clang-cl` 通过显式注册的 `llvm::vfs::VaultFileSystem` 在内存中实时透明解密（`VaultMemoryBuffer`），缓冲区析构时自动安全擦除明文（Windows 下调用 `SecureZeroMemory`，Unix 下使用防死存储消除清零）。
+- **独立 `LVLT v2` 混合加密协议（192B 固定二进制头）**：参考 [FiloSottile/age](https://github.com/FiloSottile/age) 的 **64 KiB STREAM 分块 + RFC 8439 ChaCha20-Poly1305 AEAD + 末块防截断标记** 结构，升级为逐文件随机 32B `FEK` + **X25519 (RFC 7748) 临时密钥协商** + LLVM 内置 SIMD **BLAKE3** KDF/头部认证，头部包含非 ASCII 魔数 `\x89LVLT\r\n\x1a`、`Version=2`、精确 `PlaintextSize`、8B `ToolchainId`、32B `EphemeralPK`、48B `WrappedFEK`、16B `StreamNonce` 与 32B `HeaderMAC`，与官方 `age` 协议完全隔离。
+- **物理 PK/SK 隔离与 Arkari 自混淆保护**：
+  - `LLVMSupport`（`LLVMSupportVault`）仅内嵌 32B X25519 公钥 `PK` 与 `ToolchainId`，因此 `llvm-vault`、`lld`、`llvm-rc`、`libclang` 等工具完全不含解密逻辑与私钥材料；
+  - 私钥解密模块 `LLVMVaultDecrypt` 仅作为内部 `INTERFACE` 对象库直接链接进 `clang` 驱动（不产出独立 `.lib` 也不安装发布），`VaultKeyStore` 采用 4 份 switch 立即数分片与编译期 BLAKE3 掩码（零 `.rdata` 静态密钥数组），并支持通过 `LLVM_VAULT_SELF_OBFUSCATE=ON` 使用 Arkari `-irobf-cse/-irobf-indbr/-irobf-cie/-irobf-fla` 自混淆编译。
+- **纵深防明文泄漏守卫（完整保留 LTO）**：
+  - 通过 Clang 前端 RAII 守卫 `ScopedDenyVaultDecryption` 拦截 `-E`、`/E`、`/P`、`-frewrite-includes`、`-save-temps`、`-S`、`/FA`、`-emit-llvm`、非 LTO 的 `EmitBC`、`-emit-cir`、`-ast-dump`、`-dump-tokens`、`-emit-html` 等源码/IR/汇编导出路径，同时**无损保留 `-flto` 与 `-flto=thin`**；
+  - 对密文缓冲区自动屏蔽诊断源码片段输出（`TextDiagnostic`）、禁止 `-gembed-source` 嵌入源码到调试信息（`CGDebugInfo`），并在进程解密过密文文件时跳过 Crash Reproducer 预处理快照生成（`Driver`）。
+- **高性能直通与非侵入式集成**：仅在 7 个上游文件引入约 50 行胶水代码；对 `< 208` 字节文件及 Windows SDK / STL 明文头文件单次读盘零拷贝直通；运行时 CPUID 自动分派 `ChaCha20-Poly1305` 加速内核（x86_64 AVX2 8-block / SSE2 4-block，AArch64 NEON，Portable C++17 回退）；完整兼容 **PCH、C++ Modules、`-flto`、VS 2022 (`ClangCL`) 及全部 Arkari `-mllvm` 混淆参数**。
 
 ### 代码混淆特性 (Arkari)
 
@@ -41,66 +44,65 @@
 
 ## `llvm-vault` 使用指南
 
-### 1. 本机生成密钥并加密工程
+### 1. 本机零密钥加密源码工程
 
 ```powershell
-# 1) 生成 256-bit 主密钥（格式：LVLT-V1-<64位hex>，可选 -q 仅输出密钥串）
-llvm-vault.exe keygen
-
-# 2) 临时设置会话密钥并多线程打包加密源码目录（保留原文件名并原样复制 .sln/.vcxproj/资源文件）
-$env:LLVM_VAULT_KEY = "LVLT-V1-..."
-llvm-vault.exe encrypt --src .\my_project --dst .\my_project_vault --exclude ".git,.vs,build"
+# 使用工具链内置 X25519 公钥多线程加密源码目录（保留原文件名并原样复制 .sln/.vcxproj/资源文件）
+# 对 Windows .rc 资源脚本引用的头文件（如 resource.h）可通过 --exclude-file 保持明文以兼容 rc.exe
+llvm-vault.exe encrypt --src .\my_project --dst .\my_project_vault `
+  --exclude ".git,.vs,build" `
+  --exclude-file "resource.h,*_resources.hpp"
 ```
 
 * 默认加密扩展名（可通过 `--ext` 覆盖）：`.c,.cc,.cpp,.cxx,.h,.hpp,.hh,.hxx,.inl,.ixx`
-* 支持参数：`--chunk-log2=<12..20>`（默认 `16`，即 64 KiB）、`--jobs=<N>`（`0` 为自动并发）、`--key=<LVLT-V1-...>`、`--skip-encrypted`
+* 支持参数：`--exclude`（跳过的目录名列表）、`--exclude-file`（逗号分隔的明文原样复制文件名通配符）、`--chunk-log2=<12..20>`（默认 `16`，即 64 KiB）、`--jobs=<N>`（`0` 为自动并发）、`--skip-encrypted`
 
-### 2. 密文校验与本地解密还原
+### 2. 密文头部检查与本地按需恢复
 
 ```powershell
-# 校验 LVLT 头部格式、HeaderMAC 与完整 STREAM 载荷
-llvm-vault.exe inspect --verify .\my_project_vault\src\main.cpp
-
-# 解密目录树还原明文工程
-llvm-vault.exe decrypt --src .\my_project_vault --dst .\my_project_plain
+# 查看 LVLT v2 文件头信息（Version、ToolchainId、PlaintextSize、ChunkSize 等；仅依赖公钥，不含解密能力）
+llvm-vault.exe inspect .\my_project_vault\src\main.cpp
 ```
 
-### 3. 云端 / VS 2022 (`ClangCL`) 透明解密 + `-mllvm` 混淆编译
+> **关于本地解密恢复**：云端发行版默认开启 `-DLLVM_VAULT_ENABLE_DECRYPT=OFF`，发布目录中仅包含公钥侧 `llvm-vault.exe`（`encrypt` / `inspect`），不含任何离线解密命令。如需本地备份恢复，可在安全内网使用相同 `LLVM_VAULT_KEY_SEED` 并传入 `-DLLVM_VAULT_ENABLE_DECRYPT=ON` 单独构建 `llvm-vault-decrypt.exe`：
+>
+> ```powershell
+> llvm-vault-decrypt.exe --src .\my_project_vault --dst .\my_project_plain
+> ```
 
-> **安全提示**：切勿将 `LLVM_VAULT_KEY` 写入系统或用户持久化环境变量（注册表），仅在当前构建会话中临时注入；多密钥轮换可用 `,` 或 `;` 分隔多条 `LVLT-V1-...` 密钥。
+### 3. 云端 / VS 2022 (`ClangCL`) 零配置透明解密 + `-mllvm` 混淆编译
+
+无需设置任何密钥环境变量，直接将 `LLVMInstallDir` 指向同一 `ToolchainId` 的发行版工具链即可编译加密工程：
 
 **命令行 MSBuild（x64 / Win32 + 自定义混淆参数）**：
 
 在 `.vcxproj` 的 `<ClCompile><AdditionalOptions>` 中加入混淆选项（如 `-mllvm -irobf-cse -mllvm -irobf-fla -mllvm -irobf-indbr -mllvm -irobf-cie %(AdditionalOptions)`），然后传入对应的工具链安装目录：
 
 ```bat
-set LLVM_VAULT_KEY=LVLT-V1-...
-
 :: 编译 x64（使用 x64 工具链 llvm-vault-23-bin）
 msbuild MyProject.vcxproj /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=ClangCL /p:LLVMInstallDir=E:\ToolChains\LLVM\llvm-vault-23-bin /p:LLVMToolsVersion=23
 
-:: 编译 Win32（使用 x86 工具链 llvm-vault-23-bin-win32）
+:: 编译 Win32（使用共享同一种子的 x86 工具链 llvm-vault-23-bin-win32）
 msbuild MyProject.vcxproj /p:Configuration=Release /p:Platform=Win32 /p:PlatformToolset=ClangCL /p:LLVMInstallDir=E:\ToolChains\LLVM\llvm-vault-23-bin-win32 /p:LLVMToolsVersion=23
 ```
 
-**CMake + Ninja (`clang-cl` + `lld-link`)**：
+**CMake + Ninja (`clang-cl` + `lld-link` + ThinLTO / 混淆)**：
 
 ```powershell
-$env:LLVM_VAULT_KEY = "LVLT-V1-..."
 cmake -S .\my_project_vault -B .\build -G Ninja `
   -DCMAKE_BUILD_TYPE=Release `
   -DCMAKE_C_COMPILER=clang-cl.exe `
   -DCMAKE_CXX_COMPILER=clang-cl.exe `
   -DCMAKE_LINKER_TYPE=LLD `
-  -DCMAKE_CXX_FLAGS="-mllvm -irobf-cse -mllvm -irobf-fla -mllvm -irobf-indbr"
+  -DCMAKE_CXX_FLAGS="-flto=thin -mllvm -irobf-cse -mllvm -irobf-fla -mllvm -irobf-indbr"
 cmake --build .\build
 ```
 
 ## 编译轻量级 Windows `/MT` 发行版 (x64 & Win32)
 
-如需自行编译脱离 VS 运行库依赖的静态 `/MT` 发行目录（包含 `clang`、`clang-cl`、`lld`、`llvm-vault` 等全部工具，无需额外第三方依赖库）：
+如需自行编译脱离 VS 运行库依赖的静态 `/MT` 发行目录（包含 `clang`、`clang-cl`、`lld`、`llvm-vault` 等工具，默认不构建 `llvm-vault-decrypt`）：
 
-* 打开 **x64 Native Tools Command Prompt for VS 2022**（若需编译 Win32 工具链请使用 **x64_x86 Cross Tools Command Prompt**，即 `vcvarsamd64_x86.bat`）：
+* 打开 **x64 Native Tools Command Prompt for VS 2022**（若需编译配套 Win32 工具链请使用 **x64_x86 Cross Tools Command Prompt**，即 `vcvarsamd64_x86.bat`，并传入**相同的 `LLVM_VAULT_KEY_SEED`** 以共享 `ToolchainId` 互通加解密）：
 
 ```bat
 cmake -G Ninja -S llvm -B build-llvm-vault-23 ^
@@ -115,13 +117,20 @@ cmake -G Ninja -S llvm -B build-llvm-vault-23 ^
   -DLLVM_ENABLE_ASSERTIONS=OFF ^
   -DLLVM_ENABLE_DIA_SDK=OFF ^
   -DLLVM_INSTALL_TOOLCHAIN_ONLY=OFF ^
-  -DLLVM_INCLUDE_TESTS=OFF
+  -DLLVM_INCLUDE_TESTS=OFF ^
+  -DLLVM_PARALLEL_LINK_JOBS=2 ^
+  -DLLVM_VAULT_KEY_SEED="<your-private-64-hex-or-passphrase-seed>" ^
+  -DLLVM_VAULT_ENABLE_DECRYPT=OFF ^
+  -DLLVM_VAULT_SELF_OBFUSCATE=ON ^
+  -DLLVM_VAULT_OBFUSCATE_CLANG_CL="E:/ToolChains/LLVM/Arkari-23-bin/bin/clang-cl.exe"
 
 cmake --build build-llvm-vault-23
 cmake --install build-llvm-vault-23
 ```
 
-> 如需运行 Vault 单元测试与端到端回归测试，可将 `-DLLVM_INCLUDE_TESTS=ON` 后构建 `SupportTests`、`clang`、`lld`、`llvm-vault`、`FileCheck`、`not`、`count`，运行 `SupportTests.exe --gtest_filter="Vault*:VirtualFileSystem*"` 及 `llvm-lit.py clang/test/VFS llvm/test/tools/llvm-vault/cli.test`。
+> * 若未显式传入 `LLVM_VAULT_KEY_SEED`，CMake 会在构建目录自动生成随机种子并持久化到 `vault_key_seed.txt`（切勿提交至版本库）。
+> * 使用 MSVC 构建时配合 `-DLLVM_VAULT_SELF_OBFUSCATE=ON` 与 `-DLLVM_VAULT_OBFUSCATE_CLANG_CL` 可使用 Arkari `clang-cl` 单独对 `VaultKeyStore.cpp` 施加 4 项混淆后链接进 `clang`；使用 Clang 作为宿主编译器时则直接自动启用自混淆。
+> * 如需运行 Vault 单元测试与端到端回归测试，可将 `-DLLVM_INCLUDE_TESTS=ON` 后构建 `SupportTests`、`clang`、`lld`、`llvm-vault`、`FileCheck`、`not`、`count`，运行 `SupportTests.exe --gtest_filter="Vault*:VirtualFileSystem*"` 及 `llvm-lit.py clang/test/VFS llvm/test/tools/llvm-vault/cli.test`。
 
 对比于goron的改进：
 

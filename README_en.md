@@ -2,23 +2,29 @@
 
 <p align="center">
   <a href="./README.md">中文</a> ·
-  <a href="./docs/LLVM_VAULT_DESIGN.md">Design Spec (ZH)</a>
+  <a href="./docs/LLVM_VAULT_DESIGN.md">Design Spec (ZH)</a> ·
+  <a href="./docs/LLVM_VAULT_ARCHITECTURE.md">Architecture (ZH)</a>
 </p>
 
-<h3 align="center">Transparent Encrypted Source Compilation (LVLT v1) &amp; Code Obfuscation Toolchain Based on Arkari (LLVM 23.1.1)</h3>
+<h3 align="center">Transparent Embedded-Key Source Encryption (LVLT v2) &amp; Code Obfuscation Toolchain Based on Arkari (LLVM 23.1.1)</h3>
 
 ## Introduction
 
-**LLVM Vault** extends [Arkari](https://github.com/KomiMoe/Arkari) (LLVM 23.1.1) with an in-memory transparent source decryption engine (**`LVLT v1`**) in `llvm::vfs` and a companion CLI (`llvm-vault`), keeping plaintext source code off remote build disks while preserving full LLVM IR obfuscation support.
+**LLVM Vault** extends [Arkari](https://github.com/KomiMoe/Arkari) (LLVM 23.1.1) with an in-memory transparent source decryption engine (**`LVLT v2`**) in `llvm::vfs` and a zero-key public-key encryption CLI (`llvm-vault`), keeping plaintext source code off remote build disks with **zero external key configuration** while preserving full LLVM IR obfuscation support.
 
-### Core Addition: `llvm-vault` Transparent Source Encryption & Decryption (`LVLT v1`)
+### Core Addition: `llvm-vault` Transparent Source Encryption & Decryption (`LVLT v2`, Scheme A)
 
-See [docs/LLVM_VAULT_DESIGN.md](./docs/LLVM_VAULT_DESIGN.md) for the full design specification.
+See [docs/LLVM_VAULT_DESIGN.md](./docs/LLVM_VAULT_DESIGN.md) and [docs/LLVM_VAULT_ARCHITECTURE.md](./docs/LLVM_VAULT_ARCHITECTURE.md) for full protocol specifications and architecture details.
 
-- **Plaintext Never Touches Build Disks**: Encrypt source trees locally with `llvm-vault encrypt` (preserving `.cpp` / `.h` extensions so build files remain unchanged). During compilation, `llvm::vfs::VaultFileSystem` (wrapping `getRealFileSystem()` and `createPhysicalFileSystem()`) decrypts ciphertext directly into memory (`VaultMemoryBuffer`), wiping plaintext on destruction (`SecureZeroMemory` on Windows, anti-DSE erasure on Unix).
-- **Standalone `LVLT v1` Format**: Inspired by [FiloSottile/age](https://github.com/FiloSottile/age) (**64 KiB STREAM chunking + RFC 8439 ChaCha20-Poly1305 AEAD + final-chunk flag**), isolated via a fixed 128-byte binary header (PNG-style non-ASCII magic `\x89LVLT\r\n\x1a`, exact `PlaintextSize`, 8B `KeyId`, 32B `FileSalt`, 16B `StreamNonce`, 32B `HeaderMAC`), LLVM SIMD **BLAKE3-Keyed** KDF/header MAC, and `HeaderMAC` bound into `StreamKey` derivation so `age` cannot decrypt LVLT files.
-- **High Performance & Zero Overhead Passthrough**: Zero overhead when `LLVM_VAULT_KEY` is unset; single-read passthrough for `< 144`-byte and plaintext headers; runtime CPUID dispatch for ChaCha20-Poly1305 (AVX2 8-block / SSE2 4-block on x86_64, NEON on AArch64, portable C++17 fallback).
-- **Full `-mllvm` Obfuscation & VS 2022 `ClangCL` Support**: Available for both `x64` and `x86 (Win32)` toolchains, supporting all Arkari `-mllvm -irobf-*` flags on encrypted sources and comma/semicolon-separated multi-key rotation via `LLVM_VAULT_KEY`.
+- **Zero External Keys & Plaintext Never Touches Build Disks**: No `LLVM_VAULT_KEY` environment variable is needed. Encrypt source trees locally with `llvm-vault encrypt` (preserving `.cpp` / `.h` extensions so build files stay unchanged). During compilation, `clang` / `clang-cl` explicitly registers `llvm::vfs::VaultFileSystem` to decrypt ciphertext in memory (`VaultMemoryBuffer`) and securely wipes plaintext on destruction (`SecureZeroMemory` on Windows, anti-DSE erasure on Unix).
+- **Standalone `LVLT v2` Hybrid Format (192-Byte Fixed Header)**: Inspired by [FiloSottile/age](https://github.com/FiloSottile/age) (**64 KiB STREAM chunking + RFC 8439 ChaCha20-Poly1305 AEAD + final-chunk flag**), upgraded to per-file random 32B FEK sealing via **ephemeral X25519 (RFC 7748)** + LLVM SIMD **BLAKE3** KDF/header MAC. The 192-byte binary header binds non-ASCII magic `\x89LVLT\r\n\x1a`, `Version=2`, exact `PlaintextSize`, 8B `ToolchainId`, 32B `EphemeralPK`, 48B `WrappedFEK`, 16B `StreamNonce`, and 32B `HeaderMAC`, remaining completely isolated from `age`.
+- **Physical PK/SK Split & Self-Obfuscation**:
+  - `LLVMSupport` (`LLVMSupportVault`) embeds ONLY the 32B X25519 public key (`PK`) and `ToolchainId` — `llvm-vault`, `lld`, `llvm-rc`, and `libclang` contain zero decryption logic or secret key material.
+  - `LLVMVaultDecrypt` is an internal-only `INTERFACE` target (never built into a standalone `.lib` or installed) linked solely into `clang` (plus `SupportTests` and the optional local-only `llvm-vault-decrypt`). `VaultKeyStore` reconstructs `SK` at runtime from 4 switch-encoded immediate shares and a per-build BLAKE3 mask (zero `.rdata` key arrays), and supports Arkari self-obfuscation via `-DLLVM_VAULT_SELF_OBFUSCATE=ON`.
+- **Defense-in-Depth Leak Prevention (LTO Preserved)**:
+  - Clang's RAII `ScopedDenyVaultDecryption` blocks source/IR/assembly export modes (`-E`, `/E`, `/P`, `-frewrite-includes`, `-save-temps`, `-S`, `/FA`, `-emit-llvm`, non-LTO `EmitBC`, `-emit-cir`, `-ast-dump`, `-dump-tokens`, `-emit-html`) while **preserving `-flto` and `-flto=thin`**.
+  - Protected buffers automatically suppress source snippets in diagnostics (`TextDiagnostic`), disable `-gembed-source` debug source embedding (`CGDebugInfo`), and skip preprocessed crash reproducer generation (`Driver`).
+- **High-Performance Passthrough & Minimal Upstream Footprint**: ~50 lines across 7 upstream files; single-read zero-copy passthrough for `< 208`-byte files and plaintext Windows SDK / STL headers; runtime CPUID dispatch for ChaCha20-Poly1305 (AVX2 8-block / SSE2 4-block on x86_64, NEON on AArch64, portable C++17 fallback); full compatibility with **PCH, C++ Modules, `-flto`, VS 2022 `ClangCL`, and all Arkari `-mllvm -irobf-*` flags**.
 
 ### Obfuscation Features (Arkari)
 
@@ -38,44 +44,59 @@ Supported features:
 
 ## `llvm-vault` Usage
 
-### 1. Local Key Generation & Source Tree Encryption
+### 1. Local Zero-Key Source Tree Encryption
 
 ```powershell
-# 1) Generate a 256-bit master key (LVLT-V1-<64 hex chars>; pass -q to print key only)
-llvm-vault.exe keygen
-
-# 2) Set session key and encrypt source directory (preserves filenames and copies project/asset files)
-$env:LLVM_VAULT_KEY = "LVLT-V1-..."
-llvm-vault.exe encrypt --src .\my_project --dst .\my_project_vault --exclude ".git,.vs,build"
+# Encrypt a source directory using the toolchain's embedded X25519 public key
+# (preserves filenames, copies project/asset files, and keeps .rc resource headers plaintext via --exclude-file)
+llvm-vault.exe encrypt --src .\my_project --dst .\my_project_vault `
+  --exclude ".git,.vs,build" `
+  --exclude-file "resource.h,*_resources.hpp"
 ```
 
 * Default encrypted extensions (override via `--ext`): `.c,.cc,.cpp,.cxx,.h,.hpp,.hh,.hxx,.inl,.ixx`
-* Options: `--chunk-log2=<12..20>` (default `16`, i.e. 64 KiB), `--jobs=<N>` (`0`=auto), `--key=<LVLT-V1-...>`, `--skip-encrypted`
+* Options: `--exclude`, `--exclude-file` (comma-separated filename globs copied verbatim), `--chunk-log2=<12..20>` (default `16`, i.e. 64 KiB), `--jobs=<N>` (`0`=auto), `--skip-encrypted`
 
-### 2. Verification & Decryption
+### 2. Header Inspection & Optional Local Recovery
 
 ```powershell
-llvm-vault.exe inspect --verify .\my_project_vault\src\main.cpp
-llvm-vault.exe decrypt --src .\my_project_vault --dst .\my_project_plain
+# Inspect LVLT v2 header metadata (Version, ToolchainId, PlaintextSize, ChunkSize; public-key-only binary)
+llvm-vault.exe inspect .\my_project_vault\src\main.cpp
 ```
 
-### 3. VS 2022 (`ClangCL`) & Obfuscated Builds
+> **Local decryption note**: Cloud release packages default to `-DLLVM_VAULT_ENABLE_DECRYPT=OFF` and ship only `llvm-vault.exe` (`encrypt` / `inspect`) with no secret key. For trusted local backup recovery, build `llvm-vault-decrypt.exe` separately using the same `LLVM_VAULT_KEY_SEED` and `-DLLVM_VAULT_ENABLE_DECRYPT=ON`:
+>
+> ```powershell
+> llvm-vault-decrypt.exe --src .\my_project_vault --dst .\my_project_plain
+> ```
 
-> **Security note**: Inject `LLVM_VAULT_KEY` only into the ephemeral build process environment rather than persistent system/user registry environment variables. Multiple comma- or semicolon-separated `LVLT-V1-...` keys are supported for key rotation.
+### 3. Zero-Config VS 2022 (`ClangCL`) & Obfuscated Builds
+
+No external key environment variables are required — point `LLVMInstallDir` to a toolchain built with the matching `ToolchainId`:
 
 ```bat
-set LLVM_VAULT_KEY=LVLT-V1-...
-
 :: x64 build
 msbuild MyProject.vcxproj /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=ClangCL /p:LLVMInstallDir=E:\ToolChains\LLVM\llvm-vault-23-bin /p:LLVMToolsVersion=23
 
-:: Win32 (x86) build
+:: Win32 (x86) build (built with the same LLVM_VAULT_KEY_SEED)
 msbuild MyProject.vcxproj /p:Configuration=Release /p:Platform=Win32 /p:PlatformToolset=ClangCL /p:LLVMInstallDir=E:\ToolChains\LLVM\llvm-vault-23-bin-win32 /p:LLVMToolsVersion=23
+```
+
+**CMake + Ninja (`clang-cl` + `lld-link` + ThinLTO / Obfuscation)**:
+
+```powershell
+cmake -S .\my_project_vault -B .\build -G Ninja `
+  -DCMAKE_BUILD_TYPE=Release `
+  -DCMAKE_C_COMPILER=clang-cl.exe `
+  -DCMAKE_CXX_COMPILER=clang-cl.exe `
+  -DCMAKE_LINKER_TYPE=LLD `
+  -DCMAKE_CXX_FLAGS="-flto=thin -mllvm -irobf-cse -mllvm -irobf-fla -mllvm -irobf-indbr"
+cmake --build .\build
 ```
 
 ## Building Standalone Windows `/MT` Toolchains (x64 & Win32)
 
-From an **x64 Native Tools Command Prompt for VS 2022** (or **x64_x86 Cross Tools Command Prompt** / `vcvarsamd64_x86.bat` for Win32):
+From an **x64 Native Tools Command Prompt for VS 2022** (or **x64_x86 Cross Tools Command Prompt** / `vcvarsamd64_x86.bat` for Win32 — pass the **same `LLVM_VAULT_KEY_SEED`** so x64 and Win32 share an identical `ToolchainId`):
 
 ```bat
 cmake -G Ninja -S llvm -B build-llvm-vault-23 ^
@@ -90,11 +111,19 @@ cmake -G Ninja -S llvm -B build-llvm-vault-23 ^
   -DLLVM_ENABLE_ASSERTIONS=OFF ^
   -DLLVM_ENABLE_DIA_SDK=OFF ^
   -DLLVM_INSTALL_TOOLCHAIN_ONLY=OFF ^
-  -DLLVM_INCLUDE_TESTS=OFF
+  -DLLVM_INCLUDE_TESTS=OFF ^
+  -DLLVM_PARALLEL_LINK_JOBS=2 ^
+  -DLLVM_VAULT_KEY_SEED="<your-private-64-hex-or-passphrase-seed>" ^
+  -DLLVM_VAULT_ENABLE_DECRYPT=OFF ^
+  -DLLVM_VAULT_SELF_OBFUSCATE=ON ^
+  -DLLVM_VAULT_OBFUSCATE_CLANG_CL="E:/ToolChains/LLVM/Arkari-23-bin/bin/clang-cl.exe"
 
 cmake --build build-llvm-vault-23
 cmake --install build-llvm-vault-23
 ```
+
+> * If `LLVM_VAULT_KEY_SEED` is omitted, CMake generates a random seed once and persists it to `vault_key_seed.txt` in the build directory (never commit it).
+> * To run unit and lit tests, set `-DLLVM_INCLUDE_TESTS=ON`, build `SupportTests`, `clang`, `lld`, `llvm-vault`, `FileCheck`, `not`, `count`, and run `SupportTests.exe --gtest_filter="Vault*:VirtualFileSystem*"` and `llvm-lit.py clang/test/VFS llvm/test/tools/llvm-vault/cli.test`.
 
 Improvements over Goron:
 
