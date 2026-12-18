@@ -261,7 +261,12 @@ void maskCipher(uint8_t  mask, APInt &preIndex, uint64_t objKey,
 // The index-permutation layers do not use this key and are unaffected either
 // way.
 uint64_t pointerEncryptionKeyForModule(const Module &M, uint64_t Key) {
-  return Triple(M.getTargetTriple()).isOSBinFormatMachO() ? 0 : Key;
+  if (Triple(M.getTargetTriple()).isOSBinFormatMachO())
+    return 0;
+  unsigned PtrBits = M.getDataLayout().getPointerSizeInBits();
+  if (PtrBits > 0 && PtrBits < 64)
+    return Key & ((1ULL << PtrBits) - 1);
+  return Key;
 }
 
 // `llvm.ptrauth.sign` is only sound under the arm64e ABI, where the indirect
@@ -284,7 +289,8 @@ void createPageTable(const CreatePageTableArgs &args) {
   std::mt19937_64 re(args.RNG->operator()());
   std::shuffle(args.Objects->begin(), args.Objects->end(), re);
 
-  auto PtrEncKeyConst = ConstantInt::get(IntTy, args.PtrEncKey);
+  auto PtrEncKeyConst =
+      ConstantInt::get(IntTy, args.PtrEncKey, false, true);
   std::vector<Constant *> GVObjects;
   for (unsigned i = 0; i < args.Objects->size(); ++i) {
     auto Obj = args.Objects->at(i);
@@ -499,7 +505,8 @@ Value *buildPageTableDecryptIR(const BuildDecryptArgs &args) {
   };
 
   if (args.FuncLoopCount && !args.FuncPageTable->empty()) {
-    auto ConstantFuncKey = ConstantInt::get(IntTy, args.FuncKey);
+    auto ConstantFuncKey =
+        ConstantInt::get(IntTy, args.FuncKey, false, true);
 
     for (int i = args.FuncPageTable->size() - 1; i >= 0; --i) {
       auto   TargetPage = args.FuncPageTable->operator[](i);
@@ -520,7 +527,8 @@ Value *buildPageTableDecryptIR(const BuildDecryptArgs &args) {
     }
   }
 
-  auto ConstantModuleKey = ConstantInt::get(IntTy, args.ModuleKey);
+  auto ConstantModuleKey =
+      ConstantInt::get(IntTy, args.ModuleKey, false, true);
 
   for (int i = args.ModulePageTable->size() - 1; i >= 0; --i) {
     auto   TargetPage = args.ModulePageTable->operator[](i);
@@ -543,8 +551,8 @@ Value *buildPageTableDecryptIR(const BuildDecryptArgs &args) {
     }
     // Objects array stores encrypted integers: ptrtoint(Obj) + PtrEncKey
     auto EncInt = IRB.CreateLoad(IntTy, GEP);
-    auto DecInt = IRB.
-        CreateSub(EncInt, ConstantInt::get(IntTy, args.PtrEncKey));
+    auto DecInt = IRB.CreateSub(
+        EncInt, ConstantInt::get(IntTy, args.PtrEncKey, false, true));
     Value *DecPtr = IRB.CreateIntToPtr(DecInt, args.LoadTy);
     // Optional PAC pointer signing for AArch64
     if (args.PtrAuthKey >= 0) {
@@ -552,7 +560,7 @@ Value *buildPageTableDecryptIR(const BuildDecryptArgs &args) {
           Intrinsic::getOrInsertDeclaration(M, Intrinsic::ptrauth_sign),
           {DecPtr,
            ConstantInt::get(Type::getInt32Ty(Ctx), args.PtrAuthKey),
-           ConstantInt::get(IntTy, args.PtrAuthDisc)});
+           ConstantInt::get(IntTy, args.PtrAuthDisc, false, true)});
     }
     return DecPtr;
   }
