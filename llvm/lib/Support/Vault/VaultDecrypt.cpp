@@ -7,7 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "ChaCha20Poly1305.h"
-#include "X25519.h"
+#include "X25519Impl.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/Support/Compiler.h"
 #include "llvm/Support/Endian.h"
@@ -177,8 +177,9 @@ Error unwrapFileKey(const VaultHeader &Header, uint64_t RawFileSize,
     secureZeroMemory(HeaderBytes.data(), HeaderBytes.size());
   };
 
-  if (!detail::x25519ScalarMult(SharedSecret.data(), RecipientSecretKey.data(),
-                                Header.EphemeralPubKey.data())) {
+  if (!detail::x25519ScalarMultImpl(SharedSecret.data(),
+                                    RecipientSecretKey.data(),
+                                    Header.EphemeralPubKey.data())) {
     WipeLocal();
     return errorCodeToError(make_error_code(VaultErrc::AuthenticationFailed));
   }

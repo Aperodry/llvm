@@ -83,13 +83,19 @@ static bool isAllowedVaultInputLanguage(Language Lang) {
   return false;
 }
 
-static bool shouldAllowVaultDecryption(const FrontendOptions &FEOpts,
+static bool shouldAllowVaultDecryption(const LangOptions &LangOpts,
+                                       const FrontendOptions &FEOpts,
                                        const CodeGenOptions &CGOpts) {
   if (FEOpts.FixAndRecompile || FEOpts.EmitSymbolGraph ||
       FEOpts.ModulesEmbedAllFiles || !FEOpts.ModulesEmbedFiles.empty() ||
       !FEOpts.Plugins.empty() || !FEOpts.AddPluginActions.empty() ||
+      !FEOpts.CodeCompletionAt.FileName.empty() ||
       !CGOpts.PassPlugins.empty() ||
-      CGOpts.getEmbedBitcode() != CodeGenOptions::Embed_Off)
+      !CGOpts.OptRecordFile.empty() || !CGOpts.OptRecordPasses.empty() ||
+      CGOpts.getEmbedBitcode() != CodeGenOptions::Embed_Off ||
+      LangOpts.DumpRecordLayouts || LangOpts.DumpRecordLayoutsSimple ||
+      LangOpts.DumpRecordLayoutsCanonical ||
+      LangOpts.DumpRecordLayoutsComplete || LangOpts.DumpVTableLayouts)
     return false;
 
   for (const std::string &Arg : FEOpts.LLVMArgs) {
@@ -111,12 +117,18 @@ static bool shouldAllowVaultDecryption(const FrontendOptions &FEOpts,
   case frontend::DumpRawTokens:
   case frontend::DumpTokens:
   case frontend::EmitAssembly:
+  case frontend::EmitBC:
   case frontend::EmitCIR:
   case frontend::EmitHTML:
   case frontend::EmitLLVM:
   case frontend::ExtractAPI:
   case frontend::FixIt:
+  case frontend::GenerateHeaderUnit:
   case frontend::GenerateInterfaceStubs:
+  case frontend::GenerateModule:
+  case frontend::GenerateModuleInterface:
+  case frontend::GeneratePCH:
+  case frontend::GenerateReducedModuleInterface:
   case frontend::PluginAction:
   case frontend::PrintDependencyDirectivesSourceMinimizerOutput:
   case frontend::PrintPreamble:
@@ -127,8 +139,6 @@ static bool shouldAllowVaultDecryption(const FrontendOptions &FEOpts,
   case frontend::RunAnalysis:
   case frontend::TemplightDump:
     return false;
-  case frontend::EmitBC:
-    return CGOpts.PrepareForLTO || CGOpts.PrepareForThinLTO;
   default:
     return true;
   }
@@ -416,7 +426,7 @@ bool ExecuteCompilerInvocation(CompilerInstance *Clang) {
   if (!Act)
     return false;
   llvm::vault::ScopedAllowVaultDecryption VaultAllowGuard(
-      shouldAllowVaultDecryption(Clang->getFrontendOpts(),
+      shouldAllowVaultDecryption(Clang->getLangOpts(), Clang->getFrontendOpts(),
                                  Clang->getCodeGenOpts()));
   bool Success = Clang->ExecuteAction(*Act);
   if (Clang->getFrontendOpts().DisableFree)

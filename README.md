@@ -18,13 +18,15 @@
 
 - **上层零密钥配置，源码明文不落盘**：彻底移除外部 `LLVM_VAULT_KEY` 环境变量；本机直接使用 `llvm-vault encrypt` 将源码目录加密为保留原扩展名（`.cpp` / `.h` 等）的密文工程包，云端 `clang` / `clang-cl` 通过显式注册的 `llvm::vfs::VaultFileSystem` 在内存中实时透明解密（`VaultMemoryBuffer`），缓冲区析构时自动安全擦除明文（Windows 下调用 `SecureZeroMemory`，Unix 下使用防死存储消除清零）。
 - **独立 `LVLT v2` 混合加密协议（192B 固定二进制头）**：参考 [FiloSottile/age](https://github.com/FiloSottile/age) 的 **64 KiB STREAM 分块 + RFC 8439 ChaCha20-Poly1305 AEAD + 末块防截断标记** 结构，升级为逐文件随机 32B `FEK` + **X25519 (RFC 7748) 临时密钥协商** + LLVM 内置 SIMD **BLAKE3** KDF/头部认证，头部包含非 ASCII 魔数 `\x89LVLT\r\n\x1a`、`Version=2`、精确 `PlaintextSize`、8B `ToolchainId`、32B `EphemeralPK`、48B `WrappedFEK`、16B `StreamNonce` 与 32B `HeaderMAC`，与官方 `age` 协议完全隔离。
-- **物理 PK/SK 隔离与 Arkari 自混淆保护**：
+- **物理 PK/SK 隔离与闭环 Arkari 自混淆保护**：
   - `LLVMSupport`（`LLVMSupportVault`）仅内嵌 32B X25519 公钥 `PK` 与 `ToolchainId`，因此 `llvm-vault`、`lld`、`llvm-rc`、`libclang` 等工具完全不含解密逻辑与私钥材料；
-  - 私钥解密模块 `LLVMVaultDecrypt` 仅作为内部 `INTERFACE` 对象库直接链接进 `clang` 驱动（不产出独立 `.lib` 也不安装发布），`VaultKeyStore` 采用 4 份 switch 立即数分片与编译期 BLAKE3 掩码（零 `.rdata` 静态密钥数组），并支持通过 `LLVM_VAULT_SELF_OBFUSCATE=ON` 使用 Arkari `-irobf-cse/-irobf-indbr/-irobf-cie/-irobf-fla` 自混淆编译。
-- **纵深防明文泄漏守卫（完整保留 LTO）**：
-  - 通过 Clang 前端 RAII 守卫 `ScopedDenyVaultDecryption` 拦截 `-E`、`/E`、`/P`、`-frewrite-includes`、`-save-temps`、`-S`、`/FA`、`-emit-llvm`、非 LTO 的 `EmitBC`、`-emit-cir`、`-ast-dump`、`-dump-tokens`、`-emit-html` 等源码/IR/汇编导出路径，同时**无损保留 `-flto` 与 `-flto=thin`**；
-  - 对密文缓冲区自动屏蔽诊断源码片段输出（`TextDiagnostic`）、禁止 `-gembed-source` 嵌入源码到调试信息（`CGDebugInfo`），并在进程解密过密文文件时跳过 Crash Reproducer 预处理快照生成（`Driver`）。
-- **高性能直通与非侵入式集成**：仅在 7 个上游文件引入约 50 行胶水代码；对 `< 208` 字节文件及 Windows SDK / STL 明文头文件单次读盘零拷贝直通；运行时 CPUID 自动分派 `ChaCha20-Poly1305` 加速内核（x86_64 AVX2 8-block / SSE2 4-block，AArch64 NEON，Portable C++17 回退）；完整兼容 **PCH、C++ Modules、`-flto`、VS 2022 (`ClangCL`) 及全部 Arkari `-mllvm` 混淆参数**。
+  - 私钥解密模块 `LLVMVaultDecrypt` 仅作为内部 `INTERFACE` 对象库直接链接进 `clang` 驱动（不产出独立 `.lib` 也不安装发布），将 4 份 switch 立即数分片密钥重组与私有 `X25519` 标量乘整体合并在 `VaultDecrypt.cpp` 内部（零 `.rdata` 静态密钥数组，且不跨编译单元暴露未混淆私钥调用点），并支持通过 `LLVM_VAULT_SELF_OBFUSCATE=ON` 使用 Arkari `-irobf-cse/-irobf-indbr/-irobf-cie/-irobf-fla` 整体自混淆编译为 `VaultDecrypt.obf.obj`。
+- **默认拒绝 VFS 与纵深防明文泄漏守卫**：
+  - VFS 解密默认为**拒绝状态**（仅在合法的 Clang C/C++ 前端编译动作中通过 `ScopedAllowVaultDecryption` 授权），从根源阻断 `@rsp` 响应文件、`--config`、`-ivfsoverlay`、`-x ir`、`-mllvm @rsp`、`-arkari-cfg=密文` 等旁路读取；
+  - 禁止加载外部动态插件（`-load` / `-fplugin` / `-fpass-plugin`）、禁用 `CCC_OVERRIDE_OPTIONS` 环境变量改写、阻断 `#embed` 读取加密文件（含先 `#include` 进缓存再 `#embed`）；
+  - 拦截 `-E`、`/E`、`/P`、`/EP`、`-frewrite-includes`、`-save-temps`、`-S`、`/FA`、`-emit-llvm`、`EmitBC`（含密文 `-flto`）、`-fembed-bitcode`、`-emit-cir`、`-ast-dump`、`-ast-print`、`-dump-tokens`、`-emit-html`、`--analyze`、`-fixit`、`-emit-symbol-graph`、`/d1reportAllClassLayout`（`-fdump-record-layouts*`）、`-fdump-vtable-layouts`、`-fsave-optimization-record`、`-code-completion-at`、加密头生成 `.pch`/`.pcm` 及 `-mllvm` 调试打印项（`-print-*`/`-dot-*`/`-view-*`/`-dump-*`/`-debug*`）；
+  - 对密文缓冲区自动屏蔽诊断源码片段（`TextDiagnostic`）、禁止 `-gembed-source` 与 `-g3`/`-fdebug-macro` 写入源码/宏定义（`CGDebugInfo`），并在解密过密文时跳过 Crash Reproducer 快照（`Driver`）；所有限制**仅对密文文件生效，明文源码保留全部 LLVM 原生能力**。
+- **高性能直通与完整混淆兼容**：对 `< 208` 字节文件及 Windows SDK / STL 明文头文件单次读盘零拷贝直通；运行时 CPUID 自动分派 `ChaCha20-Poly1305` 加速内核（x86_64 AVX2 8-block / SSE2 4-block，AArch64 NEON，Portable C++17 回退）；完整兼容 **VS 2022 (`ClangCL`)、明文预编译头（PCH）及全部 Arkari `-mllvm -irobf-*` 混淆参数**。
 
 ### 代码混淆特性 (Arkari)
 
@@ -48,14 +50,15 @@
 
 ```powershell
 # 使用工具链内置 X25519 公钥多线程加密源码目录（保留原文件名并原样复制 .sln/.vcxproj/资源文件）
-# 对 Windows .rc 资源脚本引用的头文件（如 resource.h）可通过 --exclude-file 保持明文以兼容 rc.exe
+# 对 Windows .rc 资源脚本引用的头文件（如 resource.h）或仅含系统头的预编译头（如 pch.h）可通过 --exclude-file 保持明文
 llvm-vault.exe encrypt --src .\my_project --dst .\my_project_vault `
   --exclude ".git,.vs,build" `
-  --exclude-file "resource.h,*_resources.hpp"
+  --exclude-file "resource.h,*_resources.hpp,pch.h"
 ```
 
 * 默认加密扩展名（可通过 `--ext` 覆盖）：`.c,.cc,.cpp,.cxx,.h,.hpp,.hh,.hxx,.inl,.ixx`
 * 支持参数：`--exclude`（跳过的目录名列表）、`--exclude-file`（逗号分隔的明文原样复制文件名通配符）、`--chunk-log2=<12..20>`（默认 `16`，即 64 KiB）、`--jobs=<N>`（`0` 为自动并发）、`--skip-encrypted`
+* **预编译头（PCH）使用提示**：为防止借未加密 `.pch` 两步还原加密源码 AST，编译器已禁止从加密头文件直接生成 `.pch`；如工程需要使用 `pch.h`（或 `stdafx.h`），只需在加密时通过 `--exclude-file "pch.h"`（若 VS 工程同时通过 `/Yc` 编译 `pch.cpp`，则逗号分隔写入 `--exclude-file "pch.h,pch.cpp"`）将**仅包含系统/标准库头文件的 `pch.h`** 保持明文，即可继续正常使用 `/Yc` / `/Yu` 预编译头，业务源码仍保持完整加密保护。
 
 ### 2. 密文头部检查与本地按需恢复
 
@@ -86,7 +89,7 @@ msbuild MyProject.vcxproj /p:Configuration=Release /p:Platform=x64 /p:PlatformTo
 msbuild MyProject.vcxproj /p:Configuration=Release /p:Platform=Win32 /p:PlatformToolset=ClangCL /p:LLVMInstallDir=E:\ToolChains\LLVM\llvm-vault-23-bin-win32 /p:LLVMToolsVersion=23
 ```
 
-**CMake + Ninja (`clang-cl` + `lld-link` + ThinLTO / 混淆)**：
+**CMake + Ninja (`clang-cl` + `lld-link` + `-mllvm` 混淆)**：
 
 ```powershell
 cmake -S .\my_project_vault -B .\build -G Ninja `
@@ -94,7 +97,7 @@ cmake -S .\my_project_vault -B .\build -G Ninja `
   -DCMAKE_C_COMPILER=clang-cl.exe `
   -DCMAKE_CXX_COMPILER=clang-cl.exe `
   -DCMAKE_LINKER_TYPE=LLD `
-  -DCMAKE_CXX_FLAGS="-flto=thin -mllvm -irobf-cse -mllvm -irobf-fla -mllvm -irobf-indbr"
+  -DCMAKE_CXX_FLAGS="-mllvm -irobf-cse -mllvm -irobf-fla -mllvm -irobf-indbr -mllvm -irobf-cie"
 cmake --build .\build
 ```
 
@@ -129,7 +132,7 @@ cmake --install build-llvm-vault-23
 ```
 
 > * 若未显式传入 `LLVM_VAULT_KEY_SEED`，CMake 会在构建目录自动生成随机种子并持久化到 `vault_key_seed.txt`（切勿提交至版本库）。
-> * 使用 MSVC 构建时配合 `-DLLVM_VAULT_SELF_OBFUSCATE=ON` 与 `-DLLVM_VAULT_OBFUSCATE_CLANG_CL` 可使用 Arkari `clang-cl` 单独对 `VaultKeyStore.cpp` 施加 4 项混淆后链接进 `clang`；使用 Clang 作为宿主编译器时则直接自动启用自混淆。
+> * 使用 MSVC 构建时配合 `-DLLVM_VAULT_SELF_OBFUSCATE=ON` 与 `-DLLVM_VAULT_OBFUSCATE_CLANG_CL` 可使用 Arkari `clang-cl` 对合并了密钥重组与私有 `X25519` 的 `VaultDecrypt.cpp` 整体施加 4 项混淆生成 `VaultDecrypt.obf.obj` 后链接进 `clang`；使用 Clang 作为宿主编译器时则直接自动启用自混淆。
 > * 如需运行 Vault 单元测试与端到端回归测试，可将 `-DLLVM_INCLUDE_TESTS=ON` 后构建 `SupportTests`、`clang`、`lld`、`llvm-vault`、`FileCheck`、`not`、`count`，运行 `SupportTests.exe --gtest_filter="Vault*:VirtualFileSystem*"` 及 `llvm-lit.py clang/test/VFS llvm/test/tools/llvm-vault/cli.test`。
 
 对比于goron的改进：

@@ -141,7 +141,7 @@ if (VAULT_USE_EXTERNAL_OBF_DECRYPT)
     DEPENDS
       "${CMAKE_CURRENT_SOURCE_DIR}/VaultDecrypt.cpp"
       "${CMAKE_CURRENT_SOURCE_DIR}/ChaCha20Poly1305.h"
-      "${CMAKE_CURRENT_SOURCE_DIR}/X25519.h"
+      "${CMAKE_CURRENT_SOURCE_DIR}/X25519Impl.h"
       "${VAULT_SECRET_KEY_INC}"
       "${LLVM_MAIN_INCLUDE_DIR}/llvm/Support/VaultCrypto.h"
     COMMENT "Building Arkari-obfuscated VaultDecrypt.obf.obj"

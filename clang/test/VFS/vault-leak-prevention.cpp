@@ -21,6 +21,12 @@
 // RUN: not %clang_cc1 -triple x86_64-pc-windows-msvc -std=c++17 -S %t/enc/secret.cpp 2>&1 | FileCheck %s --check-prefix=DENIED
 // RUN: not %clang_cc1 -triple x86_64-pc-windows-msvc -std=c++17 -emit-llvm %t/enc/secret.cpp 2>&1 | FileCheck %s --check-prefix=DENIED
 // RUN: not %clang_cc1 -triple x86_64-pc-windows-msvc -std=c++17 -emit-llvm-bc -o %t/bad.bc %t/enc/secret.cpp 2>&1 | FileCheck %s --check-prefix=DENIED
+// RUN: not %clang --target=x86_64-pc-windows-msvc -O2 -c -flto=thin -o %t/bad_lto.obj %t/enc/secret.cpp 2>&1 | FileCheck %s --check-prefix=DENIED
+// RUN: not %clang_cc1 -std=c++20 -x c++-header -emit-pch -o %t/bad.pch %t/enc/secret.hpp 2>&1 | FileCheck %s --check-prefix=DENIED
+// RUN: not %clang_cl --target=x86_64-pc-windows-msvc /c /d1reportAllClassLayout /Fo%t/lay.obj %t/enc/secret.cpp 2>&1 | FileCheck %s --check-prefix=DENIED
+// RUN: not %clang_cc1 -triple x86_64-pc-windows-msvc -std=c++17 -fdump-vtable-layouts -emit-obj -o %t/vt.obj %t/enc/secret.cpp 2>&1 | FileCheck %s --check-prefix=DENIED
+// RUN: not %clang --target=x86_64-pc-windows-msvc -O2 -fsave-optimization-record -foptimization-record-file=%t/opt.yaml -c -o %t/opt.obj %t/enc/secret.cpp 2>&1 | FileCheck %s --check-prefix=DENIED
+// RUN: not %clang_cc1 -std=c++17 -code-completion-at=%t/enc/secret.cpp:2:1 -fsyntax-only %t/enc/secret.cpp 2>&1 | FileCheck %s --check-prefix=DENIED
 // RUN: not %clang_cc1 -std=c++17 -ast-dump %t/enc/secret.cpp 2>&1 | FileCheck %s --check-prefix=DENIED
 // RUN: not %clang_cc1 -std=c++17 -dump-tokens %t/enc/secret.cpp 2>&1 | FileCheck %s --check-prefix=DENIED
 // RUN: not %clang_cl --target=x86_64-pc-windows-msvc /E %t/enc/secret.cpp 2>&1 | FileCheck %s --check-prefix=DENIED
@@ -70,15 +76,16 @@
 // RUN: %python %t/check_bytes.py %t/plain_dbg.o PLAIN_EMBED_MARKER_666 present
 // RUN: %python %t/check_bytes.py %t/plain_dbg.o PLAIN_MACRO_MARKER_5522 present
 //
-// 8) Plaintext files retain normal -E, -S, -emit-llvm, -ast-dump, and -mllvm -print-before-all:
+// 8) Plaintext files retain normal -E, -S, -emit-llvm, -ast-dump, -flto=thin, and -mllvm -print-before-all:
 // RUN: %clang_cc1 -std=c++17 -E %t/plain_src/plain_dbg.cpp | FileCheck %s --check-prefix=PLAINOK
 // RUN: %clang_cc1 -triple x86_64-pc-windows-msvc -std=c++17 -emit-llvm -o - %t/plain_src/plain_dbg.cpp | FileCheck %s --check-prefix=PLAINIR
 // RUN: %clang_cc1 -std=c++17 -ast-dump %t/plain_src/plain_dbg.cpp | FileCheck %s --check-prefix=PLAINAST
+// RUN: %clang --target=x86_64-pc-windows-msvc -O2 -c -flto=thin %t/plain_src/plain_dbg.cpp -o %t/plain_lto.obj
 // RUN: %clang --target=x86_64-pc-windows-msvc -c -mllvm -print-before-all %t/plain_src/plain_dbg.cpp -o %t/plain_pr.obj 2>&1 | FileCheck %s --check-prefix=PLAINIR
 //
-// 9) Encrypted files preserve Arkari -mllvm obfuscation flags and -flto=thin:
+// 9) Encrypted files preserve Arkari -mllvm obfuscation flags and ignore CCC_OVERRIDE_OPTIONS:
 // RUN: %clang --target=x86_64-pc-windows-msvc -O2 -c -mllvm -irobf-cse -mllvm -irobf-cie -mllvm -irobf-indbr -mllvm -arkari-cfg=%t/plain_src/arkari_ok.json %t/enc/secret.cpp -o %t/enc_obf.obj
-// RUN: %clang --target=x86_64-pc-windows-msvc -O2 -c -flto=thin -mllvm -irobf-cse %t/enc/secret.cpp -o %t/enc_lto.obj
+// RUN: env CCC_OVERRIDE_OPTIONS=+-E %clang --target=x86_64-pc-windows-msvc -O2 -c -mllvm -irobf-cse %t/enc/secret.cpp -o %t/enc_ccc.obj
 
 // DENIED-NOT: VAULT_SECRET_TOKEN_9991
 // DENIED: LVLT vault decryption is disabled for this compiler action

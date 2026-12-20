@@ -316,13 +316,8 @@ int clang_main(int Argc, char **Argv, const llvm::ToolContext &ToolContext) {
   }
 
   llvm::StringSet<> SavedStrings;
-  // Handle CCC_OVERRIDE_OPTIONS, used for editing a command line behind the
-  // scenes.
-  if (const char *OverrideStr = ::getenv("CCC_OVERRIDE_OPTIONS")) {
-    // FIXME: Driver shouldn't take extra initial argument.
-    driver::applyOverrideOptions(Args, OverrideStr, SavedStrings,
-                                 "CCC_OVERRIDE_OPTIONS", &llvm::errs());
-  }
+  // llvm-vault disables CCC_OVERRIDE_OPTIONS to prevent silent flag tampering
+  // (e.g., stripping -mllvm obfuscation flags via environment variables).
 
   std::string Path = GetExecutablePath(ToolContext.Path, CanonicalPrefixes);
 

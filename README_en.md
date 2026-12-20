@@ -18,13 +18,14 @@ See [docs/LLVM_VAULT_DESIGN.md](./docs/LLVM_VAULT_DESIGN.md) and [docs/LLVM_VAUL
 
 - **Zero External Keys & Plaintext Never Touches Build Disks**: No `LLVM_VAULT_KEY` environment variable is needed. Encrypt source trees locally with `llvm-vault encrypt` (preserving `.cpp` / `.h` extensions so build files stay unchanged). During compilation, `clang` / `clang-cl` explicitly registers `llvm::vfs::VaultFileSystem` to decrypt ciphertext in memory (`VaultMemoryBuffer`) and securely wipes plaintext on destruction (`SecureZeroMemory` on Windows, anti-DSE erasure on Unix).
 - **Standalone `LVLT v2` Hybrid Format (192-Byte Fixed Header)**: Inspired by [FiloSottile/age](https://github.com/FiloSottile/age) (**64 KiB STREAM chunking + RFC 8439 ChaCha20-Poly1305 AEAD + final-chunk flag**), upgraded to per-file random 32B FEK sealing via **ephemeral X25519 (RFC 7748)** + LLVM SIMD **BLAKE3** KDF/header MAC. The 192-byte binary header binds non-ASCII magic `\x89LVLT\r\n\x1a`, `Version=2`, exact `PlaintextSize`, 8B `ToolchainId`, 32B `EphemeralPK`, 48B `WrappedFEK`, 16B `StreamNonce`, and 32B `HeaderMAC`, remaining completely isolated from `age`.
-- **Physical PK/SK Split & Self-Obfuscation**:
+- **Physical PK/SK Split & Closed-Loop Self-Obfuscation**:
   - `LLVMSupport` (`LLVMSupportVault`) embeds ONLY the 32B X25519 public key (`PK`) and `ToolchainId` — `llvm-vault`, `lld`, `llvm-rc`, and `libclang` contain zero decryption logic or secret key material.
-  - `LLVMVaultDecrypt` is an internal-only `INTERFACE` target (never built into a standalone `.lib` or installed) linked solely into `clang` (plus `SupportTests` and the optional local-only `llvm-vault-decrypt`). `VaultKeyStore` reconstructs `SK` at runtime from 4 switch-encoded immediate shares and a per-build BLAKE3 mask (zero `.rdata` key arrays), and supports Arkari self-obfuscation via `-DLLVM_VAULT_SELF_OBFUSCATE=ON`.
-- **Defense-in-Depth Leak Prevention (LTO Preserved)**:
-  - Clang's RAII `ScopedDenyVaultDecryption` blocks source/IR/assembly export modes (`-E`, `/E`, `/P`, `-frewrite-includes`, `-save-temps`, `-S`, `/FA`, `-emit-llvm`, non-LTO `EmitBC`, `-emit-cir`, `-ast-dump`, `-dump-tokens`, `-emit-html`) while **preserving `-flto` and `-flto=thin`**.
-  - Protected buffers automatically suppress source snippets in diagnostics (`TextDiagnostic`), disable `-gembed-source` debug source embedding (`CGDebugInfo`), and skip preprocessed crash reproducer generation (`Driver`).
-- **High-Performance Passthrough & Minimal Upstream Footprint**: ~50 lines across 7 upstream files; single-read zero-copy passthrough for `< 208`-byte files and plaintext Windows SDK / STL headers; runtime CPUID dispatch for ChaCha20-Poly1305 (AVX2 8-block / SSE2 4-block on x86_64, NEON on AArch64, portable C++17 fallback); full compatibility with **PCH, C++ Modules, `-flto`, VS 2022 `ClangCL`, and all Arkari `-mllvm -irobf-*` flags**.
+  - `LLVMVaultDecrypt` is an internal-only `INTERFACE` target (never built into a standalone `.lib` or installed) linked solely into `clang` (plus `SupportTests` and the optional local-only `llvm-vault-decrypt`). Key reconstruction (4 switch-encoded immediate shares + per-build BLAKE3 mask, zero `.rdata` arrays) and private `X25519` scalar multiplication are merged inside `VaultDecrypt.cpp` and compiled together into a single Arkari-obfuscated `VaultDecrypt.obf.obj` when `-DLLVM_VAULT_SELF_OBFUSCATE=ON`.
+- **Default-Deny VFS & Defense-in-Depth Leak Prevention**:
+  - VFS decryption defaults to **denied** and is only authorized via RAII `ScopedAllowVaultDecryption` during validated C/C++ frontend compilations — closing `@rsp`, `--config`, `-ivfsoverlay`, `-x ir`, `-mllvm @rsp`, and `-arkari-cfg=<encrypted>` bypasses.
+  - Rejects dynamic plugins (`-load` / `-fplugin` / `-fpass-plugin`), disables `CCC_OVERRIDE_OPTIONS`, blocks `#embed` on encrypted buffers (direct or cached after `#include`), and blocks source/IR/AST/layout exporters (`-E`, `/E`, `/P`, `/EP`, `-frewrite-includes`, `-save-temps`, `-S`, `/FA`, `-emit-llvm`, `EmitBC` / encrypted `-flto`, `-fembed-bitcode`, `-emit-cir`, `-ast-dump`, `-ast-print`, `-dump-tokens`, `-emit-html`, `--analyze`, `-fixit`, `-emit-symbol-graph`, `/d1reportAllClassLayout`, `-fdump-vtable-layouts`, `-fsave-optimization-record`, `-code-completion-at`, encrypted `.pch`/`.pcm` generation, and `-mllvm` IR/MIR/CFG print/dump flags).
+  - Protected buffers suppress diagnostic source snippets (`TextDiagnostic`), block `-gembed-source` and `-g3`/`-fdebug-macro` (`CGDebugInfo`), and skip crash reproducer generation (`Driver`). Plaintext files keep 100% of native LLVM features.
+- **High-Performance Passthrough & Full Obfuscation Compatibility**: Single-read zero-copy passthrough for `< 208`-byte files and plaintext Windows SDK / STL headers; runtime CPUID dispatch for ChaCha20-Poly1305 (AVX2 8-block / SSE2 4-block on x86_64, NEON on AArch64, portable C++17 fallback); full compatibility with **VS 2022 `ClangCL`, plaintext PCHs, and all Arkari `-mllvm -irobf-*` flags**.
 
 ### Obfuscation Features (Arkari)
 
@@ -48,14 +49,15 @@ Supported features:
 
 ```powershell
 # Encrypt a source directory using the toolchain's embedded X25519 public key
-# (preserves filenames, copies project/asset files, and keeps .rc resource headers plaintext via --exclude-file)
+# (preserves filenames, copies project/asset files, and keeps .rc headers or system-only pch.h plaintext via --exclude-file)
 llvm-vault.exe encrypt --src .\my_project --dst .\my_project_vault `
   --exclude ".git,.vs,build" `
-  --exclude-file "resource.h,*_resources.hpp"
+  --exclude-file "resource.h,*_resources.hpp,pch.h"
 ```
 
 * Default encrypted extensions (override via `--ext`): `.c,.cc,.cpp,.cxx,.h,.hpp,.hh,.hxx,.inl,.ixx`
 * Options: `--exclude`, `--exclude-file` (comma-separated filename globs copied verbatim), `--chunk-log2=<12..20>` (default `16`, i.e. 64 KiB), `--jobs=<N>` (`0`=auto), `--skip-encrypted`
+* **Precompiled Header (PCH) note**: Generating `.pch`/`.pcm` directly from encrypted headers is blocked to prevent two-step AST reconstruction. If a project uses `pch.h` (or `stdafx.h`), pass `--exclude-file "pch.h"` (or `--exclude-file "pch.h,pch.cpp"` if VS `/Yc` also compiles a `pch.cpp` stub) so a **system/STL-header-only `pch.h`** stays plaintext and continues working normally with `/Yc` / `/Yu` while encrypted business sources remain protected.
 
 ### 2. Header Inspection & Optional Local Recovery
 
@@ -82,7 +84,7 @@ msbuild MyProject.vcxproj /p:Configuration=Release /p:Platform=x64 /p:PlatformTo
 msbuild MyProject.vcxproj /p:Configuration=Release /p:Platform=Win32 /p:PlatformToolset=ClangCL /p:LLVMInstallDir=E:\ToolChains\LLVM\llvm-vault-23-bin-win32 /p:LLVMToolsVersion=23
 ```
 
-**CMake + Ninja (`clang-cl` + `lld-link` + ThinLTO / Obfuscation)**:
+**CMake + Ninja (`clang-cl` + `lld-link` + `-mllvm` Obfuscation)**:
 
 ```powershell
 cmake -S .\my_project_vault -B .\build -G Ninja `
@@ -90,7 +92,7 @@ cmake -S .\my_project_vault -B .\build -G Ninja `
   -DCMAKE_C_COMPILER=clang-cl.exe `
   -DCMAKE_CXX_COMPILER=clang-cl.exe `
   -DCMAKE_LINKER_TYPE=LLD `
-  -DCMAKE_CXX_FLAGS="-flto=thin -mllvm -irobf-cse -mllvm -irobf-fla -mllvm -irobf-indbr"
+  -DCMAKE_CXX_FLAGS="-mllvm -irobf-cse -mllvm -irobf-fla -mllvm -irobf-indbr -mllvm -irobf-cie"
 cmake --build .\build
 ```
 
