@@ -8,6 +8,7 @@
 #include "llvm/IR/Module.h"
 #include "llvm/IR/DiagnosticInfo.h"
 #include "llvm/Support/JSON.h"
+#include "llvm/Support/VaultCrypto.h"
 #include "llvm/Support/VirtualFileSystem.h"
 #include "llvm/Support/IOSandbox.h"
 
@@ -57,6 +58,7 @@ std::shared_ptr<ObfuscationOptions> ObfuscationOptions::readConfigFile(
     return result;
   }
   auto BypassSandbox = sys::sandbox::scopedDisable();
+  llvm::vault::ScopedDenyVaultDecryption DenyConfig(true);
   auto vfs = llvm::vfs::getRealFileSystem();
 
   if (!vfs->exists(FileName)) {

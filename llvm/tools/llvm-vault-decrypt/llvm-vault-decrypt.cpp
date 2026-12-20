@@ -105,6 +105,7 @@ Error ensureNotNestedDestination(StringRef SrcDir, StringRef DstDir) {
 
 int main(int argc, char **argv) {
   InitLLVM X(argc, argv);
+  ScopedAllowVaultDecryption AllowDecrypt(true);
 
   cl::HideUnrelatedOptions(VaultDecryptCat);
   cl::ParseCommandLineOptions(

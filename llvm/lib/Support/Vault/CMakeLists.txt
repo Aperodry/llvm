@@ -7,7 +7,7 @@ option(LLVM_VAULT_ENABLE_DECRYPT
 option(LLVM_VAULT_SELF_OBFUSCATE
   "Compile LLVMVaultDecrypt with Arkari -mllvm obfuscation passes" OFF)
 set(LLVM_VAULT_OBFUSCATE_CLANG_CL "" CACHE FILEPATH
-  "Optional Arkari clang-cl.exe path used to self-obfuscate VaultKeyStore.cpp when building with MSVC")
+  "Optional Arkari clang-cl.exe path used to self-obfuscate VaultDecrypt.cpp when building with MSVC")
 
 set(VAULT_KEYGEN_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/gen_vault_keys.py")
 set(VAULT_PUBLIC_KEY_INC "${CMAKE_CURRENT_BINARY_DIR}/VaultEmbeddedPublicKey.inc")
@@ -75,17 +75,16 @@ endif()
 # Never built into a standalone .lib or installed; linked ONLY into trusted
 # compiler driver (clang), SupportTests, and optional local llvm-vault-decrypt.
 set(VAULT_DECRYPT_CORE_FILES
-  VaultDecrypt.cpp
   VaultFileSystem.cpp
 )
 
-set(VAULT_USE_EXTERNAL_OBF_KS OFF)
+set(VAULT_USE_EXTERNAL_OBF_DECRYPT OFF)
 if (LLVM_VAULT_SELF_OBFUSCATE AND MSVC AND NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND EXISTS "${LLVM_VAULT_OBFUSCATE_CLANG_CL}")
-  set(VAULT_USE_EXTERNAL_OBF_KS ON)
+  set(VAULT_USE_EXTERNAL_OBF_DECRYPT ON)
 endif()
 
-if (NOT VAULT_USE_EXTERNAL_OBF_KS)
-  list(APPEND VAULT_DECRYPT_CORE_FILES VaultKeyStore.cpp)
+if (NOT VAULT_USE_EXTERNAL_OBF_DECRYPT)
+  list(APPEND VAULT_DECRYPT_CORE_FILES VaultDecrypt.cpp)
 endif()
 
 add_library(LLVMVaultDecryptCore OBJECT EXCLUDE_FROM_ALL ${VAULT_DECRYPT_CORE_FILES})
@@ -105,50 +104,53 @@ endif()
 add_library(LLVMVaultDecrypt INTERFACE)
 target_sources(LLVMVaultDecrypt INTERFACE $<BUILD_INTERFACE:$<TARGET_OBJECTS:LLVMVaultDecryptCore>>)
 
-if (VAULT_USE_EXTERNAL_OBF_KS)
-  set(VAULT_KS_OBJ "${CMAKE_CURRENT_BINARY_DIR}/VaultKeyStore.obf.obj")
+if (VAULT_USE_EXTERNAL_OBF_DECRYPT)
+  set(VAULT_DEC_OBJ "${CMAKE_CURRENT_BINARY_DIR}/VaultDecrypt.obf.obj")
   if (CMAKE_SIZEOF_VOID_P EQUAL 8)
-    set(VAULT_KS_TARGET "--target=x86_64-pc-windows-msvc")
+    set(VAULT_DEC_TARGET "--target=x86_64-pc-windows-msvc")
   else()
-    set(VAULT_KS_TARGET "--target=i686-pc-windows-msvc")
+    set(VAULT_DEC_TARGET "--target=i686-pc-windows-msvc")
   endif()
   if ("${CMAKE_MSVC_RUNTIME_LIBRARY}" STREQUAL "MultiThreaded")
-    set(VAULT_KS_CRT "/MT")
+    set(VAULT_DEC_CRT "/MT")
   else()
-    set(VAULT_KS_CRT "/MD")
+    set(VAULT_DEC_CRT "/MD")
   endif()
   if (LLVM_ENABLE_ASSERTIONS)
-    set(VAULT_KS_ASSERT_DEF "-UNDEBUG")
+    set(VAULT_DEC_ASSERT_DEF "-UNDEBUG")
   else()
-    set(VAULT_KS_ASSERT_DEF "-DNDEBUG")
+    set(VAULT_DEC_ASSERT_DEF "-DNDEBUG")
   endif()
 
   add_custom_command(
-    OUTPUT "${VAULT_KS_OBJ}"
+    OUTPUT "${VAULT_DEC_OBJ}"
     COMMAND "${LLVM_VAULT_OBFUSCATE_CLANG_CL}"
-      ${VAULT_KS_TARGET}
-      /nologo /c /O2 ${VAULT_KS_CRT} /std:c++17 /EHs-c- /GR- /utf-8
-      ${VAULT_KS_ASSERT_DEF} -D_HAS_EXCEPTIONS=0
+      ${VAULT_DEC_TARGET}
+      /nologo /c /O2 ${VAULT_DEC_CRT} /std:c++17 /EHs-c- /GR- /utf-8
+      ${VAULT_DEC_ASSERT_DEF} -D_HAS_EXCEPTIONS=0
       "-I${LLVM_MAIN_INCLUDE_DIR}"
       "-I${LLVM_INCLUDE_DIR}"
+      "-I${CMAKE_CURRENT_SOURCE_DIR}"
       "-I${CMAKE_CURRENT_BINARY_DIR}"
       -mllvm -irobf-cse
       -mllvm -irobf-indbr
       -mllvm -irobf-cie
       -mllvm -irobf-fla
-      "/Fo${VAULT_KS_OBJ}"
-      "${CMAKE_CURRENT_SOURCE_DIR}/VaultKeyStore.cpp"
+      "/Fo${VAULT_DEC_OBJ}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/VaultDecrypt.cpp"
     DEPENDS
-      "${CMAKE_CURRENT_SOURCE_DIR}/VaultKeyStore.cpp"
+      "${CMAKE_CURRENT_SOURCE_DIR}/VaultDecrypt.cpp"
+      "${CMAKE_CURRENT_SOURCE_DIR}/ChaCha20Poly1305.h"
+      "${CMAKE_CURRENT_SOURCE_DIR}/X25519.h"
       "${VAULT_SECRET_KEY_INC}"
       "${LLVM_MAIN_INCLUDE_DIR}/llvm/Support/VaultCrypto.h"
-    COMMENT "Building Arkari-obfuscated VaultKeyStore.obf.obj"
+    COMMENT "Building Arkari-obfuscated VaultDecrypt.obf.obj"
     VERBATIM
   )
-  add_custom_target(LLVMVaultKeyStoreObf DEPENDS "${VAULT_KS_OBJ}")
-  add_dependencies(LLVMVaultDecrypt LLVMVaultKeyStoreObf)
-  set_source_files_properties("${VAULT_KS_OBJ}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
-  target_sources(LLVMVaultDecrypt INTERFACE "$<BUILD_INTERFACE:${VAULT_KS_OBJ}>")
+  add_custom_target(LLVMVaultDecryptObf DEPENDS "${VAULT_DEC_OBJ}")
+  add_dependencies(LLVMVaultDecrypt LLVMVaultDecryptObf)
+  set_source_files_properties("${VAULT_DEC_OBJ}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+  target_sources(LLVMVaultDecrypt INTERFACE "$<BUILD_INTERFACE:${VAULT_DEC_OBJ}>")
   message(STATUS "LVLT v2 self-obfuscation enabled via ${LLVM_VAULT_OBFUSCATE_CLANG_CL}")
 elseif (LLVM_VAULT_SELF_OBFUSCATE AND NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   message(WARNING

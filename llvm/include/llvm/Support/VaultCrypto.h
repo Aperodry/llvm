@@ -160,11 +160,30 @@ LLVM_ABI bool isVaultBufferProtected(StringRef Buf);
 /// Return true if this process has decrypted at least one LVLT v2 file.
 LLVM_ABI bool hasProcessDecryptedVaultFiles();
 
-/// Return true if a pre-decryption denial guard is currently active.
+/// Return true if LVLT decryption is currently authorized for this process
+/// (AllowDepth > 0 && DenyDepth == 0). Process starts in default-deny state.
+LLVM_ABI bool isProcessVaultDecryptionAllowed();
+
+/// Return true if LVLT decryption is currently denied for this process.
 LLVM_ABI bool isProcessVaultDecryptionDenied();
 
-/// RAII guard that denies LVLT decryption for the duration of a restricted
-/// compiler action (e.g., -E, -S, -emit-llvm, -ast-dump, -save-temps).
+/// RAII guard that authorizes LVLT decryption within a validated compiler
+/// action or trusted local recovery tool.
+class LLVM_ABI ScopedAllowVaultDecryption {
+public:
+  explicit ScopedAllowVaultDecryption(bool Enable = true);
+  ~ScopedAllowVaultDecryption();
+
+  ScopedAllowVaultDecryption(const ScopedAllowVaultDecryption &) = delete;
+  ScopedAllowVaultDecryption &
+  operator=(const ScopedAllowVaultDecryption &) = delete;
+
+private:
+  bool Active = false;
+};
+
+/// RAII guard that explicitly denies LVLT decryption even while nested inside
+/// a ScopedAllowVaultDecryption scope (e.g., #embed or config file readers).
 class LLVM_ABI ScopedDenyVaultDecryption {
 public:
   explicit ScopedDenyVaultDecryption(bool Enable = true);
@@ -242,8 +261,7 @@ LLVM_ABI void makeChunkNonce(uint64_t ChunkIndex, bool IsLast,
                              uint8_t OutNonce[VaultAEADNonceSize]);
 LLVM_ABI bool constantTimeEquals(ArrayRef<uint8_t> A, ArrayRef<uint8_t> B);
 
-// Defined ONLY in LLVMVaultDecrypt/VaultKeyStore.cpp and VaultDecrypt.cpp.
-void reconstructEmbeddedSecretKey(uint8_t OutSK[VaultKeySize]);
+// Defined ONLY in LLVMVaultDecrypt/VaultDecrypt.cpp.
 Error decryptVaultDataWithSecretKey(
     ArrayRef<uint8_t> Ciphertext, ArrayRef<uint8_t> RecipientSecretKey,
     ArrayRef<uint8_t> RecipientPublicKey, ArrayRef<uint8_t> ExpectedToolchainId,

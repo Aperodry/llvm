@@ -95,6 +95,8 @@ TEST(VaultFileSystemTest, TransparentDecryptPlainAndEncryptedMixed) {
   auto VaultFS = llvm::vfs::createVaultFileSystem(
       IntrusiveRefCntPtr<llvm::vfs::FileSystem>(BaseFS.release()));
 
+  ScopedAllowVaultDecryption Allow(true);
+
   // Verify status() reports exact plaintext sizes.
   auto StTiny = VaultFS->status(TinyPath);
   ASSERT_TRUE(static_cast<bool>(StTiny));
@@ -182,20 +184,38 @@ TEST(VaultFileSystemTest, DenyGuardAndToolchainMismatch) {
   auto VaultFS = llvm::vfs::createVaultFileSystem(
       IntrusiveRefCntPtr<llvm::vfs::FileSystem>(BaseFS.release()));
 
-  // Wrong toolchain must fail with ToolchainMismatch.
+  // Default-deny before ScopedAllowVaultDecryption: status() passes raw stat
+  // without touching keys, getBuffer() rejects encrypted files, plaintext ok.
+  {
+    auto RawSt = VaultFS->status(EncPath);
+    ASSERT_TRUE(static_cast<bool>(RawSt));
+    EXPECT_EQ(RawSt->getSize(), Cipher.size());
+
+    auto DefaultDeniedBuf = VaultFS->getBufferForFile(EncPath);
+    EXPECT_FALSE(static_cast<bool>(DefaultDeniedBuf));
+    EXPECT_EQ(DefaultDeniedBuf.getError(),
+              make_error_code(VaultErrc::ActionNotPermitted));
+
+    auto PlainBuf = VaultFS->getBufferForFile(PlainPath);
+    ASSERT_TRUE(static_cast<bool>(PlainBuf));
+    EXPECT_EQ((*PlainBuf)->getBuffer(), Plain);
+  }
+
+  ScopedAllowVaultDecryption Allow(true);
+
+  // Wrong toolchain must fail with ToolchainMismatch once authorized.
   auto ForeignSt = VaultFS->status(ForeignPath);
   EXPECT_FALSE(static_cast<bool>(ForeignSt));
   EXPECT_EQ(ForeignSt.getError(),
             make_error_code(VaultErrc::ToolchainMismatch));
 
-  // Under ScopedDenyVaultDecryption, encrypted file is blocked at both status()
-  // and openFileForRead(), while plaintext continues working transparently.
+  // Nested ScopedDenyVaultDecryption overrides Allow for encrypted reads while
+  // plaintext continues working transparently.
   {
     ScopedDenyVaultDecryption Deny(true);
-    auto DeniedSt = VaultFS->status(EncPath);
-    EXPECT_FALSE(static_cast<bool>(DeniedSt));
-    EXPECT_EQ(DeniedSt.getError(),
-              make_error_code(VaultErrc::ActionNotPermitted));
+    auto RawSt = VaultFS->status(EncPath);
+    ASSERT_TRUE(static_cast<bool>(RawSt));
+    EXPECT_EQ(RawSt->getSize(), Cipher.size());
 
     auto DeniedBuf = VaultFS->getBufferForFile(EncPath);
     EXPECT_FALSE(static_cast<bool>(DeniedBuf));
@@ -207,7 +227,7 @@ TEST(VaultFileSystemTest, DenyGuardAndToolchainMismatch) {
     EXPECT_EQ((*PlainBuf)->getBuffer(), Plain);
   }
 
-  // Once guard leaves scope, encrypted file reads cleanly again.
+  // Once nested deny leaves scope, encrypted file reads cleanly again.
   auto RestoredBuf = VaultFS->getBufferForFile(EncPath);
   ASSERT_TRUE(static_cast<bool>(RestoredBuf));
   EXPECT_EQ((*RestoredBuf)->getBuffer(), Plain);
@@ -230,6 +250,8 @@ TEST(VaultFileSystemTest, RepeatedReadsVolatileAndDirectoryIteration) {
   auto BaseFS = llvm::vfs::createPhysicalFileSystem();
   auto VaultFS = llvm::vfs::createVaultFileSystem(
       IntrusiveRefCntPtr<llvm::vfs::FileSystem>(BaseFS.release()));
+
+  ScopedAllowVaultDecryption Allow(true);
 
   // Partial slice read (simulating #embed limit(N)).
   auto F = VaultFS->openFileForReadBinary(EncPath);

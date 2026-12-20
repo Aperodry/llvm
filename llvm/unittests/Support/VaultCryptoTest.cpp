@@ -111,16 +111,8 @@ TEST(VaultCryptoTest, RFC7748X25519VectorsAndSmallOrderCheck) {
 
 TEST(VaultCryptoTest, EmbeddedKeyAndToolchainIdConsistency) {
   // Cross-verify Python gen_vault_keys.py outputs against C++ X25519 & BLAKE3.
-  uint8_t ReconstructedSK[VaultKeySize] = {};
-  vault::detail::reconstructEmbeddedSecretKey(ReconstructedSK);
-
-  uint8_t DerivedPK[VaultPublicKeySize] = {};
-  vault::detail::x25519ScalarMultBase(DerivedPK, ReconstructedSK);
-  secureZeroMemory(ReconstructedSK, sizeof(ReconstructedSK));
-
   ArrayRef<uint8_t> EmbeddedPK = getEmbeddedPublicKey();
   ASSERT_EQ(EmbeddedPK.size(), VaultPublicKeySize);
-  EXPECT_EQ(std::memcmp(DerivedPK, EmbeddedPK.data(), VaultPublicKeySize), 0);
 
   std::array<uint8_t, VaultToolchainIdSize> DerivedId = {};
   vault::detail::computeToolchainId(EmbeddedPK, DerivedId);
@@ -129,6 +121,28 @@ TEST(VaultCryptoTest, EmbeddedKeyAndToolchainIdConsistency) {
   EXPECT_EQ(
       std::memcmp(DerivedId.data(), EmbeddedId.data(), VaultToolchainIdSize),
       0);
+
+  // Encrypt with embedded public key and decrypt with embedded obfuscated SK.
+  const std::string Probe = "embedded-keypair-consistency-probe";
+  SmallVector<uint8_t, 0> Cipher;
+  ASSERT_THAT_ERROR(
+      encryptVaultDataWithEmbeddedKey(
+          ArrayRef<uint8_t>(reinterpret_cast<const uint8_t *>(Probe.data()),
+                            Probe.size()),
+          Cipher),
+      Succeeded());
+
+  Expected<VaultHeader> HdrOrErr = VaultHeader::parse(Cipher);
+  ASSERT_THAT_EXPECTED(HdrOrErr, Succeeded());
+  ASSERT_THAT_ERROR(verifyHeaderWithEmbeddedKey(*HdrOrErr, Cipher.size()),
+                    Succeeded());
+
+  std::vector<uint8_t> PlainOut(Probe.size());
+  ASSERT_THAT_ERROR(decryptVaultData(Cipher, PlainOut, &*HdrOrErr),
+                    Succeeded());
+  EXPECT_EQ(std::string(reinterpret_cast<const char *>(PlainOut.data()),
+                        PlainOut.size()),
+            Probe);
 }
 
 TEST(VaultCryptoTest, RFC8439Poly1305Vector) {
@@ -351,6 +365,20 @@ TEST(VaultCryptoTest, BufferRegistrySlicesAndConcurrency) {
   ASSERT_THAT_ERROR(encryptVaultDataWithEmbeddedKey(PlainBytes, Cipher),
                     Succeeded());
 
+  // Process defaults to deny until ScopedAllowVaultDecryption is entered.
+  EXPECT_FALSE(isProcessVaultDecryptionAllowed());
+  EXPECT_TRUE(isProcessVaultDecryptionDenied());
+  {
+    auto DefaultDenied = decryptVaultBuffer(Cipher, "default_denied.cpp");
+    EXPECT_FALSE(static_cast<bool>(DefaultDenied));
+    EXPECT_EQ(DefaultDenied.getError(),
+              make_error_code(VaultErrc::ActionNotPermitted));
+  }
+
+  ScopedAllowVaultDecryption Allow(true);
+  EXPECT_TRUE(isProcessVaultDecryptionAllowed());
+  EXPECT_FALSE(isProcessVaultDecryptionDenied());
+
   const char *FreedStart = nullptr;
   size_t FreedSize = 0;
   {
@@ -371,10 +399,12 @@ TEST(VaultCryptoTest, BufferRegistrySlicesAndConcurrency) {
   // After destruction, buffer must be unregistered.
   EXPECT_FALSE(isVaultBufferProtected(StringRef(FreedStart, FreedSize)));
 
-  // Nested ScopedDenyVaultDecryption RAII guard behavior.
+  // Nested ScopedDenyVaultDecryption overrides ScopedAllowVaultDecryption.
+  EXPECT_TRUE(isProcessVaultDecryptionAllowed());
   EXPECT_FALSE(isProcessVaultDecryptionDenied());
   {
     ScopedDenyVaultDecryption Outer(true);
+    EXPECT_FALSE(isProcessVaultDecryptionAllowed());
     EXPECT_TRUE(isProcessVaultDecryptionDenied());
     auto DeniedOrErr = decryptVaultBuffer(Cipher, "denied.cpp");
     EXPECT_FALSE(static_cast<bool>(DeniedOrErr));
@@ -386,6 +416,7 @@ TEST(VaultCryptoTest, BufferRegistrySlicesAndConcurrency) {
     }
     EXPECT_TRUE(isProcessVaultDecryptionDenied());
   }
+  EXPECT_TRUE(isProcessVaultDecryptionAllowed());
   EXPECT_FALSE(isProcessVaultDecryptionDenied());
 
   // Multi-threaded concurrent decrypt/register/query/destroy stress test.

@@ -47,8 +47,62 @@ using namespace llvm::opt;
 
 namespace clang {
 
-static bool shouldDenyVaultDecryption(const FrontendOptions &FEOpts,
-                                      const CodeGenOptions &CGOpts) {
+static bool isForbiddenVaultLLVMArg(StringRef Arg) {
+  if (Arg.starts_with("@"))
+    return true;
+  StringRef Name = Arg;
+  while (Name.starts_with("-"))
+    Name = Name.drop_front();
+  Name = Name.split('=').first;
+  if (Name.empty())
+    return false;
+  return Name.starts_with("print-") || Name.starts_with("dot-") ||
+         Name.starts_with("view-") || Name.starts_with("dump-") ||
+         Name.starts_with("ir-dump-") || Name.starts_with("filter-print-") ||
+         Name == "debug" || Name.starts_with("debug-");
+}
+
+static bool isAllowedVaultInputLanguage(Language Lang) {
+  switch (Lang) {
+  case Language::C:
+  case Language::CXX:
+  case Language::ObjC:
+  case Language::ObjCXX:
+  case Language::OpenCL:
+  case Language::OpenCLCXX:
+  case Language::CUDA:
+  case Language::HIP:
+  case Language::HLSL:
+    return true;
+  case Language::Unknown:
+  case Language::Asm:
+  case Language::CIR:
+  case Language::LLVM_IR:
+    return false;
+  }
+  return false;
+}
+
+static bool shouldAllowVaultDecryption(const FrontendOptions &FEOpts,
+                                       const CodeGenOptions &CGOpts) {
+  if (FEOpts.FixAndRecompile || FEOpts.EmitSymbolGraph ||
+      FEOpts.ModulesEmbedAllFiles || !FEOpts.ModulesEmbedFiles.empty() ||
+      !FEOpts.Plugins.empty() || !FEOpts.AddPluginActions.empty() ||
+      !CGOpts.PassPlugins.empty() ||
+      CGOpts.getEmbedBitcode() != CodeGenOptions::Embed_Off)
+    return false;
+
+  for (const std::string &Arg : FEOpts.LLVMArgs) {
+    if (isForbiddenVaultLLVMArg(Arg))
+      return false;
+  }
+
+  for (const FrontendInputFile &Input : FEOpts.Inputs) {
+    if (Input.getKind().getFormat() != InputKind::Source ||
+        !isAllowedVaultInputLanguage(Input.getKind().getLanguage()))
+      return false;
+  }
+
   switch (FEOpts.ProgramAction) {
   case frontend::ASTDeclList:
   case frontend::ASTDump:
@@ -61,17 +115,22 @@ static bool shouldDenyVaultDecryption(const FrontendOptions &FEOpts,
   case frontend::EmitHTML:
   case frontend::EmitLLVM:
   case frontend::ExtractAPI:
+  case frontend::FixIt:
+  case frontend::GenerateInterfaceStubs:
+  case frontend::PluginAction:
   case frontend::PrintDependencyDirectivesSourceMinimizerOutput:
   case frontend::PrintPreamble:
   case frontend::PrintPreprocessedInput:
   case frontend::RewriteMacros:
   case frontend::RewriteObjC:
   case frontend::RewriteTest:
-    return true;
-  case frontend::EmitBC:
-    return !(CGOpts.PrepareForLTO || CGOpts.PrepareForThinLTO);
-  default:
+  case frontend::RunAnalysis:
+  case frontend::TemplightDump:
     return false;
+  case frontend::EmitBC:
+    return CGOpts.PrepareForLTO || CGOpts.PrepareForThinLTO;
+  default:
+    return true;
   }
 }
 
@@ -267,6 +326,17 @@ bool ExecuteCompilerInvocation(CompilerInstance *Clang) {
     return true;
   }
 
+  if (!Clang->getFrontendOpts().Plugins.empty() ||
+      !Clang->getCodeGenOpts().PassPlugins.empty()) {
+    for (const std::string &Path : Clang->getFrontendOpts().Plugins)
+      Clang->getDiagnostics().Report(diag::err_fe_unable_to_load_plugin)
+          << Path << "dynamic plugins are disabled in llvm-vault builds";
+    for (const std::string &Path : Clang->getCodeGenOpts().PassPlugins)
+      Clang->getDiagnostics().Report(diag::err_fe_unable_to_load_plugin)
+          << Path << "pass plugins are disabled in llvm-vault builds";
+    return false;
+  }
+
   Clang->LoadRequestedPlugins();
 
   // Honor -mllvm.
@@ -345,9 +415,9 @@ bool ExecuteCompilerInvocation(CompilerInstance *Clang) {
   std::unique_ptr<FrontendAction> Act(CreateFrontendAction(*Clang));
   if (!Act)
     return false;
-  llvm::vault::ScopedDenyVaultDecryption VaultDenyGuard(
-      shouldDenyVaultDecryption(Clang->getFrontendOpts(),
-                                Clang->getCodeGenOpts()));
+  llvm::vault::ScopedAllowVaultDecryption VaultAllowGuard(
+      shouldAllowVaultDecryption(Clang->getFrontendOpts(),
+                                 Clang->getCodeGenOpts()));
   bool Success = Clang->ExecuteAction(*Act);
   if (Clang->getFrontendOpts().DisableFree)
     llvm::BuryPointer(std::move(Act));

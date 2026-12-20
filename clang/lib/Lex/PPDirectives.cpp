@@ -46,6 +46,7 @@
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/SaveAndRestore.h"
+#include "llvm/Support/VaultCrypto.h"
 #include <algorithm>
 #include <cassert>
 #include <cstddef>
@@ -4141,8 +4142,12 @@ void Preprocessor::HandleEmbedDirective(SourceLocation HashLoc,
   if (Filename.empty())
     return;
 
-  OptionalFileEntryRef MaybeFileRef =
-      this->LookupEmbedFile(Filename, isAngled, /*OpenFile=*/true);
+  OptionalFileEntryRef MaybeFileRef;
+  {
+    llvm::vault::ScopedDenyVaultDecryption DenyEmbed(true);
+    MaybeFileRef =
+        this->LookupEmbedFile(Filename, isAngled, /*OpenFile=*/true);
+  }
   if (!MaybeFileRef) {
     // could not find file
     if (Callbacks && Callbacks->EmbedFileNotFound(Filename)) {
@@ -4157,8 +4162,11 @@ void Preprocessor::HandleEmbedDirective(SourceLocation HashLoc,
     return;
   }
 
-  std::optional<llvm::MemoryBufferRef> MaybeFile =
-      getSourceManager().getMemoryBufferForFileOrNone(*MaybeFileRef);
+  std::optional<llvm::MemoryBufferRef> MaybeFile;
+  {
+    llvm::vault::ScopedDenyVaultDecryption DenyEmbed(true);
+    MaybeFile = getSourceManager().getMemoryBufferForFileOrNone(*MaybeFileRef);
+  }
   if (!MaybeFile) {
     // could not find file
     Diag(FilenameTok, diag::err_cannot_open_file)
@@ -4166,6 +4174,11 @@ void Preprocessor::HandleEmbedDirective(SourceLocation HashLoc,
     return;
   }
   StringRef BinaryContents = MaybeFile->getBuffer();
+  if (llvm::vault::isVaultBufferProtected(BinaryContents)) {
+    Diag(FilenameTok, diag::err_cannot_open_file)
+        << Filename << "encrypted LVLT vault file cannot be embedded";
+    return;
+  }
 
   // The order is important between 'offset' and 'limit'; we want to offset
   // first and then limit second; otherwise we may reduce the notional resource

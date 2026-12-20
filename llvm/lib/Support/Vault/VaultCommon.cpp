@@ -108,6 +108,17 @@ public:
     return AnyDecrypted.load(std::memory_order_acquire);
   }
 
+  void pushAllowDecryption() {
+    AllowDecryptionDepth.fetch_add(1, std::memory_order_acq_rel);
+  }
+
+  void popAllowDecryption() {
+    unsigned Prev =
+        AllowDecryptionDepth.fetch_sub(1, std::memory_order_acq_rel);
+    assert(Prev > 0 && "Unbalanced ScopedAllowVaultDecryption");
+    (void)Prev;
+  }
+
   void pushDenyDecryption() {
     DenyDecryptionDepth.fetch_add(1, std::memory_order_acq_rel);
   }
@@ -118,14 +129,16 @@ public:
     (void)Prev;
   }
 
-  bool isDecryptionDenied() const {
-    return DenyDecryptionDepth.load(std::memory_order_acquire) > 0;
+  bool isDecryptionAllowed() const {
+    return AllowDecryptionDepth.load(std::memory_order_acquire) > 0 &&
+           DenyDecryptionDepth.load(std::memory_order_acquire) == 0;
   }
 
 private:
   mutable llvm::sys::SmartRWMutex<true> Mutex;
   std::map<uintptr_t, uintptr_t> ActiveRanges;
   std::atomic<bool> AnyDecrypted{false};
+  std::atomic<unsigned> AllowDecryptionDepth{0};
   std::atomic<unsigned> DenyDecryptionDepth{0};
 };
 
@@ -243,8 +256,23 @@ bool hasProcessDecryptedVaultFiles() {
   return VaultBufferRegistry::get().hasAnyDecrypted();
 }
 
+bool isProcessVaultDecryptionAllowed() {
+  return VaultBufferRegistry::get().isDecryptionAllowed();
+}
+
 bool isProcessVaultDecryptionDenied() {
-  return VaultBufferRegistry::get().isDecryptionDenied();
+  return !VaultBufferRegistry::get().isDecryptionAllowed();
+}
+
+ScopedAllowVaultDecryption::ScopedAllowVaultDecryption(bool Enable)
+    : Active(Enable) {
+  if (Active)
+    VaultBufferRegistry::get().pushAllowDecryption();
+}
+
+ScopedAllowVaultDecryption::~ScopedAllowVaultDecryption() {
+  if (Active)
+    VaultBufferRegistry::get().popAllowDecryption();
 }
 
 ScopedDenyVaultDecryption::ScopedDenyVaultDecryption(bool Enable)

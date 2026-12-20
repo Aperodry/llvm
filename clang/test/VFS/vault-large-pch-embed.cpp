@@ -1,17 +1,18 @@
 // Test large multi-chunk (>64KiB) and >256KiB peek-path encrypted files,
-// precompiled headers (-emit-pch / -include-pch), C23 #embed + limit(),
-// and UTF-8 BOM + CRLF encrypted C++ sources without any external key.
+// precompiled headers (-emit-pch / -include-pch), C23 #embed of plaintext
+// binary assets from encrypted source, and UTF-8 BOM + CRLF encrypted C++
+// sources without any external key.
 //
 // RUN: rm -rf %t && split-file %s %t
 // RUN: %python %t/gen.py %t/plain
-// RUN: llvm-vault encrypt --src %t/plain --dst %t/enc --ext .c,.cpp,.h,.hpp,.bin
+// RUN: llvm-vault encrypt --src %t/plain --dst %t/enc --ext .c,.cpp,.h,.hpp
 //
 // 1) Precompile encrypted header (>64KiB multi-chunk) into unencrypted binary .pch,
 //    then consume it from an encrypted >256KiB TU (exercises VaultEagerReadThreshold peek path).
 // RUN: %clang_cc1 -std=c++20 -x c++-header -emit-pch -o %t/large.pch %t/enc/large_hdr.hpp
 // RUN: %clang_cc1 -std=c++20 -include-pch %t/large.pch -fsyntax-only %t/enc/huge_tu.cpp
 //
-// 2) Encrypted C23 #embed (full + limit(4)) + UTF-8 BOM + CRLF encrypted file:
+// 2) Encrypted C23 source embedding plaintext binary asset + UTF-8 BOM + CRLF encrypted file:
 // RUN: %clang_cc1 -std=c23 -I %t/enc -fsyntax-only %t/enc/embed_test.c
 // RUN: %clang_cc1 -std=c++20 -fsyntax-only %t/enc/bom_crlf.cpp
 

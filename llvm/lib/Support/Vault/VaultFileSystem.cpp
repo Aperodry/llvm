@@ -67,10 +67,10 @@ public:
         IsBinary(IsBinary) {}
 
   llvm::ErrorOr<Status> status() override {
+    if (!vault::isProcessVaultDecryptionAllowed())
+      return RawStatus;
     if (std::error_code EC = ensureProbed())
       return EC;
-    if (IsEncrypted && vault::isProcessVaultDecryptionDenied())
-      return make_error_code(vault::VaultErrc::ActionNotPermitted);
     return IsEncrypted ? AdjustedStatus : RawStatus;
   }
 
@@ -83,11 +83,33 @@ public:
   llvm::ErrorOr<std::unique_ptr<MemoryBuffer>>
   getBuffer(const Twine &Name, int64_t FileSize, bool RequiresNullTerminator,
             bool IsVolatile) override {
-    if (std::error_code EC = ensureProbed())
-      return EC;
-
     SmallString<256> NameBuf;
     StringRef NameStr = Name.toStringRef(NameBuf);
+
+    if (!vault::isProcessVaultDecryptionAllowed()) {
+      CachedRawBuf.reset();
+      // Reject any LVLT encrypted file without touching the secret key, while
+      // letting plaintext files (e.g., response files, configs, plaintext -E)
+      // pass through untouched.
+      auto BufOrErr = Underlying->getBuffer(NameStr, FileSize,
+                                            RequiresNullTerminator, IsVolatile);
+      if (!BufOrErr)
+        return BufOrErr;
+      if (vault::VaultHeader::hasVaultMagic(asBytes(**BufOrErr)))
+        return make_error_code(vault::VaultErrc::ActionNotPermitted);
+      if ((*BufOrErr)->getBufferSize() < vault::VaultMagic.size()) {
+        auto PeekOrErr = Underlying->getBuffer(
+            NameStr, static_cast<int64_t>(vault::VaultMagic.size()),
+            /*RequiresNullTerminator=*/false, /*IsVolatile=*/true);
+        if (PeekOrErr &&
+            vault::VaultHeader::hasVaultMagic(asBytes(**PeekOrErr)))
+          return make_error_code(vault::VaultErrc::ActionNotPermitted);
+      }
+      return BufOrErr;
+    }
+
+    if (std::error_code EC = ensureProbed())
+      return EC;
 
     if (!IsEncrypted) {
       if (CachedRawBuf && !IsVolatile &&
@@ -202,6 +224,9 @@ VaultFileSystem::VaultFileSystem(IntrusiveRefCntPtr<FileSystem> BaseFS)
 llvm::ErrorOr<Status> VaultFileSystem::status(const Twine &Path) {
   llvm::ErrorOr<Status> RawStatusOrErr = getUnderlyingFS().status(Path);
   if (!RawStatusOrErr)
+    return RawStatusOrErr;
+
+  if (!vault::isProcessVaultDecryptionAllowed())
     return RawStatusOrErr;
 
   if (!RawStatusOrErr->isRegularFile() ||

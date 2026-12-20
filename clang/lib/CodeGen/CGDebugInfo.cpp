@@ -4066,6 +4066,14 @@ llvm::DIType *CGDebugInfo::CreateTypeDefinition(const EnumType *Ty) {
 llvm::DIMacro *CGDebugInfo::CreateMacro(llvm::DIMacroFile *Parent,
                                         unsigned MType, SourceLocation LineLoc,
                                         StringRef Name, StringRef Value) {
+  if (LineLoc.isValid()) {
+    SourceManager &SM = CGM.getContext().getSourceManager();
+    bool Invalid = false;
+    StringRef Buf =
+        SM.getBufferData(SM.getFileID(SM.getSpellingLoc(LineLoc)), &Invalid);
+    if (!Invalid && llvm::vault::isVaultBufferProtected(Buf))
+      return nullptr;
+  }
   unsigned Line = LineLoc.isInvalid() ? 0 : getLineNumber(LineLoc);
   return DBuilder.createMacro(Parent, Line, MType, Name, Value);
 }

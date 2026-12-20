@@ -9,6 +9,8 @@
 #include "ChaCha20Poly1305.h"
 #include "X25519.h"
 #include "llvm/ADT/SmallString.h"
+#include "llvm/Support/Compiler.h"
+#include "llvm/Support/Endian.h"
 #include "llvm/Support/MemAlloc.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/VaultCrypto.h"
@@ -19,6 +21,100 @@
 namespace llvm::vault {
 
 namespace {
+
+#include "VaultEmbeddedSecretKey.inc"
+
+inline uint64_t rotl64(uint64_t V, unsigned R) {
+  return (V << R) | (V >> (64U - R));
+}
+
+LLVM_ATTRIBUTE_NOINLINE uint64_t loadShareA(unsigned Index) {
+  volatile unsigned Idx = Index;
+  switch (Idx & 3U) {
+  case 0:
+    return SecretShareA[0];
+  case 1:
+    return SecretShareA[1];
+  case 2:
+    return SecretShareA[2];
+  default:
+    return SecretShareA[3];
+  }
+}
+
+LLVM_ATTRIBUTE_NOINLINE uint64_t loadMaskA(unsigned Index) {
+  volatile unsigned Idx = Index;
+  switch (Idx & 3U) {
+  case 0:
+    return SecretMaskA[0];
+  case 1:
+    return SecretMaskA[1];
+  case 2:
+    return SecretMaskA[2];
+  default:
+    return SecretMaskA[3];
+  }
+}
+
+LLVM_ATTRIBUTE_NOINLINE uint64_t loadShareB(unsigned Index) {
+  volatile unsigned Idx = Index;
+  switch (Idx & 3U) {
+  case 0:
+    return SecretShareB[0];
+  case 1:
+    return SecretShareB[1];
+  case 2:
+    return SecretShareB[2];
+  default:
+    return SecretShareB[3];
+  }
+}
+
+LLVM_ATTRIBUTE_NOINLINE uint64_t loadShareC(unsigned Index) {
+  volatile unsigned Idx = Index;
+  switch (Idx & 3U) {
+  case 0:
+    return SecretShareC[0];
+  case 1:
+    return SecretShareC[1];
+  case 2:
+    return SecretShareC[2];
+  default:
+    return SecretShareC[3];
+  }
+}
+
+LLVM_ATTRIBUTE_NOINLINE unsigned loadRot(unsigned Index) {
+  volatile unsigned Idx = Index;
+  switch (Idx & 3U) {
+  case 0:
+    return SecretRot[0];
+  case 1:
+    return SecretRot[1];
+  case 2:
+    return SecretRot[2];
+  default:
+    return SecretRot[3];
+  }
+}
+
+LLVM_ATTRIBUTE_ALWAYS_INLINE void
+reconstructEmbeddedSecretKeyImpl(uint8_t OutSK[VaultKeySize]) {
+  for (unsigned I = 0; I < 4; ++I) {
+    uint64_t A = loadShareA(I);
+    uint64_t M = loadMaskA(I);
+    uint64_t B = loadShareB(I);
+    uint64_t C = loadShareC(I);
+    unsigned R = loadRot(I);
+    uint64_t Word = ((A ^ M) - rotl64(B, R)) ^ C;
+    support::endian::write64le(OutSK + I * 8, Word);
+    secureZeroMemory(&A, sizeof(A));
+    secureZeroMemory(&M, sizeof(M));
+    secureZeroMemory(&B, sizeof(B));
+    secureZeroMemory(&C, sizeof(C));
+    secureZeroMemory(&Word, sizeof(Word));
+  }
+}
 
 /// MemoryBuffer subclass owning decrypted plaintext, registering its address
 /// range in VaultBufferRegistry, and wiping memory upon destruction.
@@ -203,7 +299,7 @@ Error verifyHeaderWithEmbeddedKey(const VaultHeader &Header,
                                   uint64_t RawFileSize) {
   std::array<uint8_t, VaultKeySize> SecretKey = {};
   std::array<uint8_t, VaultKeySize> FileKey = {};
-  detail::reconstructEmbeddedSecretKey(SecretKey.data());
+  reconstructEmbeddedSecretKeyImpl(SecretKey.data());
   Error Err =
       unwrapFileKey(Header, RawFileSize, SecretKey, getEmbeddedPublicKey(),
                     getEmbeddedToolchainId(), FileKey);
@@ -216,7 +312,7 @@ Error decryptVaultData(ArrayRef<uint8_t> Ciphertext,
                        MutableArrayRef<uint8_t> OutPlaintext,
                        const VaultHeader *PreParsedHeader) {
   std::array<uint8_t, VaultKeySize> SecretKey = {};
-  detail::reconstructEmbeddedSecretKey(SecretKey.data());
+  reconstructEmbeddedSecretKeyImpl(SecretKey.data());
   Error Err = detail::decryptVaultDataWithSecretKey(
       Ciphertext, SecretKey, getEmbeddedPublicKey(), getEmbeddedToolchainId(),
       OutPlaintext, PreParsedHeader);
